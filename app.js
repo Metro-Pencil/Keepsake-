@@ -381,7 +381,7 @@ function snapshotKey(snapshot) {
     const v = snapshot.videos[id];
     videos[id] = `${v.base}|${v.parts.length}|${v.enc ? 1 : 0}|${v.name}`;
   }
-  const { baseRev, baseUpdatedAt, forceOverwrite, _lazyManifest, _lazyMediaKey, ...contentSnap } = snapshot;
+  const { baseRev, baseUpdatedAt, createdAt, forceOverwrite, _lazyManifest, _lazyMediaKey, ...contentSnap } = snapshot;
   return JSON.stringify({ ...contentSnap, images: (snapshot.images || []).map(mediaSig), audio, videos });
 }
 
@@ -853,7 +853,7 @@ async function buildNotesCacheFromLocal() {
     _bytes: typeof c.meta.size === 'number' ? c.meta.size : (typeof c.bytes === 'number' ? c.bytes : null),
     _media: typeof c.meta.mediaSize === 'number' ? c.meta.mediaSize : 0, // photos + audio held in Backblaze
   }));
-  metas.sort((x, y) => (y.updatedAt || 0) - (x.updatedAt || 0));
+  metas.sort((x, y) => ((y.createdAt || y.updatedAt || 0) - (x.createdAt || x.updatedAt || 0)) || String(y.id || '').localeCompare(String(x.id || '')));
   return metas;
 }
 
@@ -1846,6 +1846,12 @@ async function flushOutbox(opts) {
             continue;
           }
           if (!payload) { await clearOutbox(item.id); syncJobEnd(item.id, 'offline'); continue; } // genuinely missing
+          if (Number.isFinite(st.lastServerRev)) {
+            payload = { ...payload, baseRev: Number.isFinite(payload.baseRev) ? Math.max(payload.baseRev, st.lastServerRev) : st.lastServerRev };
+          }
+          if (Number.isFinite(st.lastServerUpdatedAt)) {
+            payload = { ...payload, baseUpdatedAt: Number.isFinite(payload.baseUpdatedAt) ? Math.max(payload.baseUpdatedAt, st.lastServerUpdatedAt) : st.lastServerUpdatedAt };
+          }
           if (forceOverwriteId && forceOverwriteId === item.id) payload = { ...payload, forceOverwrite: true };
           result = await API.saveNote(item.id, payload, jobReporter(item.id, st));
           if (result && result.yielded) {
@@ -1866,6 +1872,14 @@ async function flushOutbox(opts) {
         if (item.op === 'delete') {
           await removeCachedNote(item.id);
         } else {
+          if (result && result.note) {
+            if (Number.isFinite(result.note.rev)) st.lastServerRev = result.note.rev;
+            if (Number.isFinite(result.note.updatedAt)) st.lastServerUpdatedAt = result.note.updatedAt;
+            if (item.id === editingNoteId) {
+              if (Number.isFinite(result.note.rev)) editingBaseRev = result.note.rev;
+              if (Number.isFinite(result.note.updatedAt)) editingBaseUpdatedAt = result.note.updatedAt;
+            }
+          }
           await cacheNote(result.note, payload.content);
           if (payload.lockType === 'time' && payload.password2 && payload.unlockAt && lockNow() >= payload.unlockAt) {
             await cacheVault(item.id, payload.password2, result.note.updatedAt);
@@ -1977,6 +1991,7 @@ function revealLockedCard(id) {
 let editingNoteId = null;        // generated client-side the moment the editor opens — see openEditorWithContent
 let editingBaseRev = null;       // server revision when opened (for multi-device conflict detection)
 let editingBaseUpdatedAt = null;
+let editingCreatedAt = null;     // creation timestamp locked when note is created/opened
 let noteExistsOnServer = false;  // false until this note's first background save actually succeeds
 let editorAudio = {};            // clip id -> { data (audio data: URL), dur (seconds), name }
 let lightboxIndex = 0;
@@ -2204,7 +2219,7 @@ function cardHTML(meta) {
         <div class="card-snippet">${escapeHTML(snippet)}</div>
       </div>
       <div class="card-footer">
-        <span class="card-meta">${fmtDate(meta.updatedAt || meta.createdAt)}${typeof meta._bytes === 'number' ? ' \u00b7 ' + formatBytes(meta._bytes + (meta._media || 0)) : ''}</span>
+        <span class="card-meta">${fmtDate(meta.createdAt || meta.updatedAt)}${typeof meta._bytes === 'number' ? ' \u00b7 ' + formatBytes(meta._bytes + (meta._media || 0)) : ''}</span>
         ${actions}
       </div>
     </article>`;
@@ -2365,10 +2380,17 @@ function lockedTitleFor(payload, title) {
 function synthesizeMeta(id, payload) {
   const existing = notesCache.find((m) => m.id === id);
   const now = Date.now();
+  const createdAt = existing && Number.isFinite(existing.createdAt)
+    ? existing.createdAt
+    : (Number.isFinite(payload.createdAt) && payload.createdAt > 0 ? payload.createdAt : now);
+  const rev = existing && Number.isFinite(existing.rev)
+    ? existing.rev
+    : (Number.isFinite(payload.baseRev) ? payload.baseRev : undefined);
   return {
     id,
-    createdAt: existing ? existing.createdAt : now,
+    createdAt,
     updatedAt: now,
+    ...(rev !== undefined ? { rev } : {}),
     lockType: payload.lockType,
     unlockAt: payload.lockType === 'time' ? (payload.unlockAt || null) : null,
     title: String(payload.title || ''),
@@ -3705,8 +3727,14 @@ function openEditorWithContent(meta, content, opts) {
   // there's no "create" request that a double-tap or a network retry
   // could ever fire twice into two different notes.
   editingNoteId = isExisting ? meta.id : crypto.randomUUID();
-  editingBaseRev = isExisting && Number.isFinite(meta.rev) ? meta.rev : null;
-  editingBaseUpdatedAt = isExisting && Number.isFinite(meta.updatedAt) ? meta.updatedAt : null;
+  const prevSyncState = isExisting ? syncStateByNote.get(meta.id) : null;
+  const metaRev = isExisting && Number.isFinite(meta.rev) ? meta.rev : null;
+  const stateRev = prevSyncState && Number.isFinite(prevSyncState.lastServerRev) ? prevSyncState.lastServerRev : null;
+  editingBaseRev = (metaRev != null && stateRev != null) ? Math.max(metaRev, stateRev) : (stateRev != null ? stateRev : metaRev);
+  const metaUpd = isExisting && Number.isFinite(meta.updatedAt) ? meta.updatedAt : null;
+  const stateUpd = prevSyncState && Number.isFinite(prevSyncState.lastServerUpdatedAt) ? prevSyncState.lastServerUpdatedAt : null;
+  editingBaseUpdatedAt = (metaUpd != null && stateUpd != null) ? Math.max(metaUpd, stateUpd) : (stateUpd != null ? stateUpd : metaUpd);
+  editingCreatedAt = isExisting && Number.isFinite(meta.createdAt) ? meta.createdAt : Date.now();
   noteExistsOnServer = isExisting;
   stopAutosaveTimers();
 
@@ -3826,6 +3854,7 @@ function captureSnapshot() {
     lock: resolveLockForSnapshot(),
     baseRev: editingBaseRev,
     baseUpdatedAt: editingBaseUpdatedAt,
+    createdAt: editingCreatedAt,
   };
 }
 
@@ -3921,6 +3950,7 @@ async function buildSavePayload(snapshot, noteId, onPrepare) {
   if (mediaKeep) { payload.mediaKeep = mediaKeep; payload.mediaBytes = mediaBytes; payload.mediaKinds = mediaKinds; payload.mediaSizes = mediaSizes; payload.mediaCounts = mediaCounts; }
   if (Number.isFinite(snapshot.baseRev)) payload.baseRev = snapshot.baseRev;
   if (Number.isFinite(snapshot.baseUpdatedAt)) payload.baseUpdatedAt = snapshot.baseUpdatedAt;
+  if (Number.isFinite(snapshot.createdAt) && snapshot.createdAt > 0) payload.createdAt = snapshot.createdAt;
   if (snapshot.forceOverwrite) payload.forceOverwrite = true;
 
   return { payload, batch, hasImages: images.length > 0 || hasAudioClips || hasVideos, videos: preparedVideos, releaseBases };
@@ -4059,6 +4089,8 @@ async function syncRunOne(noteId, snapshot, state, inheritedJob) {
       learnServerTitleSupport([note]);
       flushErrorSeen.delete(noteId);
       state.lastSyncedImagesJSON = mediaKey(snapshot);
+      if (Number.isFinite(note.rev)) state.lastServerRev = note.rev;
+      if (Number.isFinite(note.updatedAt)) state.lastServerUpdatedAt = note.updatedAt;
       if (editing()) {
         editingBaseRev = Number.isFinite(note.rev) ? note.rev : editingBaseRev;
         editingBaseUpdatedAt = Number.isFinite(note.updatedAt) ? note.updatedAt : editingBaseUpdatedAt;
@@ -4109,7 +4141,13 @@ async function syncRunOne(noteId, snapshot, state, inheritedJob) {
 
 function maybeContinueQueued(noteId, state, inheritedJob) {
   if (state.queued && !deletedNotes.has(noteId)) {
-    const next = state.queued;
+    const next = { ...state.queued };
+    if (Number.isFinite(state.lastServerRev)) {
+      next.baseRev = Number.isFinite(next.baseRev) ? Math.max(next.baseRev, state.lastServerRev) : state.lastServerRev;
+    }
+    if (Number.isFinite(state.lastServerUpdatedAt)) {
+      next.baseUpdatedAt = Number.isFinite(next.baseUpdatedAt) ? Math.max(next.baseUpdatedAt, state.lastServerUpdatedAt) : state.lastServerUpdatedAt;
+    }
     state.queued = null;
     state.inFlight = true;
     state.inFlightKey = snapshotKey(next);

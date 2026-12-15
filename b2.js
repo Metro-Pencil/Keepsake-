@@ -38,12 +38,27 @@
   const ORPHAN_GRACE_MS = 60 * 60 * 1000; // an unreferenced upload is only swept after an hour
   const META_CACHE_KEY = 'ks_b2_metacache';
   const CLOCK_KEY = 'ks_b2_clockoffset';
+  const CLIENT_ID_KEY = 'ks_b2_clientId';
 
   /* ------------------------------------------------------------------ settings */
 
   function lsGet(k) { try { return root.localStorage.getItem(k) || ''; } catch (e) { return ''; } }
   function lsSet(k, v) { try { root.localStorage.setItem(k, v); } catch (e) { /* private mode */ } }
   function lsDel(k) { try { root.localStorage.removeItem(k); } catch (e) { /* private mode */ } }
+
+  let cachedClientId = '';
+  function getClientId() {
+    if (cachedClientId) return cachedClientId;
+    let id = lsGet(CLIENT_ID_KEY);
+    if (!id) {
+      id = (root.crypto && typeof root.crypto.randomUUID === 'function')
+        ? root.crypto.randomUUID()
+        : (Date.now().toString(36) + '-' + Math.random().toString(36).slice(2));
+      lsSet(CLIENT_ID_KEY, id);
+    }
+    cachedClientId = id;
+    return id;
+  }
 
   // Tolerates "https://s3.us-west-004.backblazeb2.com/" pasted with the scheme or a trailing slash.
   function cleanHost(s) { return String(s || '').trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '').toLowerCase(); }
@@ -669,11 +684,14 @@
   function metaFromBody(existing, body, now, size) {
     const lockType = body.lockType === 'quick' || body.lockType === 'time' ? body.lockType : 'none';
     const prevRev = existing && Number.isFinite(existing.rev) ? existing.rev : 0;
+    const bodyCreatedAt = Number.isFinite(body.createdAt) && body.createdAt > 0 ? Math.floor(body.createdAt) : now;
+    const updatedBy = (typeof body.deviceId === 'string' && body.deviceId) ? body.deviceId : getClientId();
     return {
       id: existing ? existing.id : body.id,
-      createdAt: existing ? existing.createdAt : now,
+      createdAt: existing && Number.isFinite(existing.createdAt) ? existing.createdAt : bodyCreatedAt,
       updatedAt: now,
       rev: prevRev + 1,
+      updatedBy,
       lockType,
       unlockAt: lockType === 'time' ? validUnlockAt(body.unlockAt) : null,
       // The title is stored in plain text for every note, locked or not, so a locked note can be
@@ -763,7 +781,7 @@
       notes.push(meta);
     });
     saveMetaCache(fresh);
-    notes.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    notes.sort((a, b) => ((b.createdAt || b.updatedAt || 0) - (a.createdAt || a.updatedAt || 0)) || String(b.id || '').localeCompare(String(a.id || '')));
     return { notes };
   }
 
@@ -788,9 +806,12 @@
       throw err;
     }
     const { meta: existing, etag: existingEtag } = await readMetaWithEtag(id); // also refreshes the server clock
+    const clientId = (typeof body.deviceId === 'string' && body.deviceId) ? body.deviceId : getClientId();
+    const sameDevice = !!(existing && existing.updatedBy && existing.updatedBy === clientId);
     // Optimistic concurrency check: if another device saved a newer revision since this edit began,
     // surface a 409 conflict instead of silently overwriting it (unless explicitly forced).
-    if (existing && !existing.corrupted && !body.forceOverwrite) {
+    // Edits whose latest server revision was written by this exact same device never conflict.
+    if (existing && !existing.corrupted && !body.forceOverwrite && !sameDevice) {
       const hasBaseRev = Number.isFinite(body.baseRev);
       const hasBaseUpdated = Number.isFinite(body.baseUpdatedAt);
       const revConflict = hasBaseRev && Number.isFinite(existing.rev) && existing.rev > body.baseRev;
@@ -806,7 +827,7 @@
     const now = body.lockType === 'time' ? clock.now() : Date.now();
     const contentJSON = JSON.stringify(body.content);
     const contentBytes = enc.encode(contentJSON);
-    const meta = metaFromBody(existing && !existing.corrupted ? existing : null, { ...body, id }, now, contentBytes.length);
+    const meta = metaFromBody(existing && !existing.corrupted ? existing : null, { ...body, id, deviceId: clientId }, now, contentBytes.length);
 
     // Write immutable revisioned content/vault objects before atomically flipping meta/{id}.json,
     // so an interrupted save or concurrent reader never sees half-updated content paired with old meta.
@@ -836,7 +857,8 @@
     // (returns 501 NotImplemented), so do a final pre-commit rev check right before flipping meta.
     if (existing && !existing.corrupted && !body.forceOverwrite && typeof body.baseRev === 'number') {
       const latestMeta = await readMeta(id).catch(() => null);
-      if (latestMeta && !latestMeta.corrupted && typeof latestMeta.rev === 'number' && latestMeta.rev > body.baseRev) {
+      const latestSameDevice = !!(latestMeta && latestMeta.updatedBy && latestMeta.updatedBy === clientId);
+      if (latestMeta && !latestMeta.corrupted && !latestSameDevice && typeof latestMeta.rev === 'number' && latestMeta.rev > body.baseRev) {
         deleteObject(newContentKey).catch(() => {});
         if (newVaultKey) deleteObject(newVaultKey).catch(() => {});
         const err = new Error('This note was updated on another device since you opened it.');

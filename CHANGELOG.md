@@ -6,6 +6,12 @@ All notable changes to this project are recorded here, following
 small — gets a version bump. If the version number hasn't moved,
 nothing changed; that's the whole point of keeping one.
 
+## v1.16.10 — 2026-12-16
+
+- **Fixed false "Conflict: edited on another device" errors on the same device.** Each device now stamps its persistent client ID (`updatedBy`) on saved note metadata so retries, queued edits, and interrupted saves from the same device never falsely conflict with themselves while genuine multi-device edits are still protected. Also fixed stale `baseRev`/`baseUpdatedAt` propagation across queued mid-flight edits, `synthesizeMeta()`, `flushOutbox()`, and note reopens.
+- **Locked note order by creation date and time (newest first).** Notes in both the Notes and Locked tabs now stay permanently sorted by `createdAt` descending (preserving original creation time even across offline creation and repeated edits), and note cards display the creation date.
+- Service worker cache v41.
+
 ## v1.16.9 — 2026-11-27
 
 - **Fixed Backblaze B2 `501 NotImplemented` save failure.** Removed the `If-Match` conditional header on `PutObject` in `b2.js` (which Backblaze B2's S3 API rejects with *"A header you provided implies functionality that is not implemented"*), keeping immutable revisioned content/vault writes and adding a final pre-commit revision check right before updating `meta/{id}.json`.
