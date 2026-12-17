@@ -6,6 +6,11 @@ All notable changes to this project are recorded here, following
 small — gets a version bump. If the version number hasn't moved,
 nothing changed; that's the whole point of keeping one.
 
+## v1.16.12 — 2026-12-17
+
+- **Fixed UI freeze and long-clip (>15 min) failure when playing `.awb` / `.amr` recordings.** Moved AMR-WB/AMR-NB decoding off the main thread into a dedicated Web Worker (`amr-worker.js`) that streams frames in 10-second chunks into a standard 16-bit PCM WAV Blob played by the browser's native `<audio>` element—eliminating UI freezes, removing the 15-minute Web Audio fallback cap, and cutting memory usage in half. Also made initial `.awb` duration probing asynchronous so opening notes with many large call recordings stays responsive.
+- Service worker cache v43.
+
 ## v1.16.11 — 2026-12-17
 
 - **In-app playback and duration support for AMR-WB (`.awb`), AMR-NB (`.amr`), and `.3gp` call recordings.** Added `amr.js` (`KSAmr`) with instant pure-JS frame-header duration probing (so clips show real lengths instead of `–:––`), ISO-BMFF `.3gp`/`.m4a` `sawb`/`samr` container extraction, and on-demand WebAssembly decoding (`@audio/amr-decode`, cached by the service worker for offline playback) wired directly into Keepsake's Web Audio player.

@@ -4770,6 +4770,7 @@ const FORCE_REFRESH_SHELL_FILES = [
   './devices.js',
   './offline.js',
   './amr.js',
+  './amr-worker.js',
   './manifest.json',
   './icon-192.png',
   './icon-512.png',
@@ -5655,26 +5656,41 @@ function audioChipHTML(id) {
 }
 
 function hydrateAudioChips(root) {
+  const amrToProbe = [];
   let hasAmr = false;
   root.querySelectorAll('ks-audio').forEach((el) => {
     const id = el.getAttribute('data-id');
     const clip = editorAudio[id];
     if (clip && window.KSAmr && KSAmr.isAmrClip(clip)) {
       hasAmr = true;
-      if (!(clip.dur > 0)) {
-        try {
-          const comma = clip.data.indexOf(',');
-          if (comma > 0) {
-            const d = KSAmr.probeDuration(b64ToBytes(clip.data.slice(comma + 1)));
-            if (d > 0) clip.dur = d;
-          }
-        } catch (e) { /* leave unknown */ }
-      }
+      if (!(clip.dur > 0)) amrToProbe.push(id);
     }
     el.setAttribute('contenteditable', 'false');
     el.innerHTML = audioChipHTML(id);
   });
   if (hasAmr && window.KSAmr && navigator.onLine) KSAmr.preload();
+  // Probe missing AMR/AWB durations one clip per tick so opening a note with many large clips never freezes the UI.
+  if (amrToProbe.length && window.KSAmr) {
+    const targetNoteId = editingNoteId;
+    (async () => {
+      for (const id of amrToProbe) {
+        await new Promise((r) => setTimeout(r, 0));
+        if (editingNoteId !== targetNoteId) return;
+        const clip = editorAudio[id];
+        if (!clip || clip.dur > 0) continue;
+        try {
+          const comma = clip.data.indexOf(',');
+          if (comma > 0) {
+            const d = KSAmr.probeDuration(b64ToBytes(clip.data.slice(comma + 1)));
+            if (d > 0) {
+              clip.dur = d;
+              document.querySelectorAll(`#editor-body ks-audio[data-id="${id}"]`).forEach((el) => { el.innerHTML = audioChipHTML(id); });
+            }
+          }
+        } catch (e) { /* leave unknown */ }
+      }
+    })();
+  }
 }
 
 function insertAudioChip(id) {
@@ -5740,7 +5756,11 @@ function canFitMedia(storedLen) {
 // It plays through an <audio> element first. If that is refused, errors, or never actually moves,
 // it switches by itself to decoding the clip with Web Audio and playing that, from the same spot.
 
-const audioUrls = new Map(); // clip id -> blob: URL
+const audioUrls = new Map(); // clip id -> blob: URL (raw clip bytes, used for non-AMR playback & Download)
+const decodedAmrUrls = new Map(); // clip id -> blob: URL (decoded 16-bit PCM WAV for native <audio> playback)
+const decodedAmrPending = new Map(); // clip id -> Promise<{ url, duration }>
+// 1-sample silent WAV used to unlock the <audio> element inside a tap while the AMR Web Worker decodes.
+const SILENT_WAV_URL = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 const Voice = {
   el: null, key: null, src: null, loadedKey: null,
   mode: 'element', playing: false, ended: false, dur: 0,
@@ -5800,13 +5820,36 @@ function audioUrlSync(id) {
   return url;
 }
 
+async function decodeAmrClipToUrl(id) {
+  if (decodedAmrUrls.has(id)) {
+    const clip = editorAudio[id];
+    return { url: decodedAmrUrls.get(id), duration: (clip && clip.dur) || 0 };
+  }
+  if (decodedAmrPending.has(id)) return decodedAmrPending.get(id);
+  const p = (async () => {
+    const clip = editorAudio[id];
+    if (!clip) throw new Error('missing');
+    const comma = clip.data.indexOf(',');
+    const bytes = b64ToBytes(clip.data.slice(comma + 1));
+    const { blob, duration } = await KSAmr.decodeToWavBlob(bytes);
+    const url = URL.createObjectURL(blob);
+    decodedAmrUrls.set(id, url);
+    if (duration > 0) voiceLearnDuration('clip:' + id, duration);
+    return { url, duration };
+  })().finally(() => { decodedAmrPending.delete(id); });
+  decodedAmrPending.set(id, p);
+  return p;
+}
+
 function voiceSourceForClip(id) {
   const clip = editorAudio[id];
   if (!clip) return null;
+  const isAmr = !!(window.KSAmr && KSAmr.isAmrClip(clip));
   return {
-    url: audioUrlSync(id),
+    clipId: id,
+    url: isAmr ? (decodedAmrUrls.get(id) || null) : audioUrlSync(id),
     dur: clip.dur || 0,
-    isAmr: !!(window.KSAmr && KSAmr.isAmrClip(clip)),
+    isAmr,
     bytes: async () => b64ToBytes(clip.data.slice(clip.data.indexOf(',') + 1)).buffer,
   };
 }
@@ -5868,7 +5911,7 @@ function voiceLoad(key, getSource) {
   voiceStop();
   let src = null;
   try { src = getSource(); } catch (e) { toast('Couldn\u2019t read this clip.'); return false; }
-  if (!src || !src.url) return false;
+  if (!src || (!src.url && !src.isAmr)) return false;
   Voice.key = key; Voice.src = src; Voice.dur = src.dur || 0;
   return true;
 }
@@ -5884,13 +5927,35 @@ function voiceToggle(key, getSource) {
 
 function voicePlay() {
   if (Voice.mode === 'webaudio') { voicePlayBuffer(); return; }
-  if (Voice.src && Voice.src.isAmr && window.KSAmr) {
+  const el = voiceEnsureEl();
+  if (Voice.src && Voice.src.isAmr && !Voice.src.url && window.KSAmr) {
+    const key = Voice.key;
+    const clipId = Voice.src.clipId;
+    // Unlock the <audio> element inside the tap so playback can start automatically once the worker finishes.
+    el.muted = true;
+    el.src = SILENT_WAV_URL;
+    const p = el.play();
+    if (p && p.catch) p.catch(() => {});
     Voice.playing = true;
     voiceChanged();
-    voiceFallback('amr');
+    toast('Preparing audio\u2026');
+    decodeAmrClipToUrl(clipId).then(({ url, duration }) => {
+      if (Voice.key !== key) return;
+      Voice.src.url = url;
+      if (duration > 0) Voice.dur = duration;
+      Voice.loadedKey = null;
+      if (Voice.playing) voicePlay();
+      else voiceChanged();
+    }).catch((e) => {
+      if (Voice.key !== key) return;
+      Voice.playing = false;
+      voiceChanged();
+      toast(e && e.decoderLoadFailed
+        ? 'Connect once to load the AWB/AMR audio player, then it will work offline.'
+        : 'This browser can\u2019t play this clip. Open \u22ef and use Download to listen elsewhere.');
+    });
     return;
   }
-  const el = voiceEnsureEl();
   if (Voice.loadedKey !== Voice.key) { el.src = Voice.src.url; Voice.loadedKey = Voice.key; el.load(); }
   if (Voice.ended) { try { el.currentTime = 0; } catch (e) { /* not seekable yet */ } Voice.ended = false; }
   el.muted = false;
@@ -5931,20 +5996,18 @@ async function voiceFallback(reason) {
     if (!Voice.ctx) throw new Error('no web audio');
     const bytes = await Voice.src.bytes();
     if (bytes.byteLength > VOICE_FALLBACK_MAX_BYTES) throw new Error('too big');
-    let buf;
-    if (window.KSAmr && (Voice.src.isAmr || KSAmr.isAmrBytes(bytes))) {
-      buf = await KSAmr.decodeToAudioBuffer(bytes, Voice.ctx);
-    } else {
-      try {
-        buf = await Voice.ctx.decodeAudioData(bytes);
-      } catch (nativeErr) {
-        if (window.KSAmr && KSAmr.isAmrBytes(bytes)) {
-          buf = await KSAmr.decodeToAudioBuffer(bytes, Voice.ctx);
-        } else {
-          throw nativeErr;
-        }
-      }
+    // If an unrecognised container (e.g. .m4a/.3gp) actually holds AMR-WB/AMR-NB, decode to WAV via worker.
+    if (window.KSAmr && Voice.src.clipId && !Voice.src.isAmr && KSAmr.isAmrBytes(bytes)) {
+      Voice.src.isAmr = true;
+      const { url, duration } = await decodeAmrClipToUrl(Voice.src.clipId);
+      if (Voice.key !== key) return;
+      Voice.src.url = url;
+      if (duration > 0) Voice.dur = duration;
+      Voice.loadedKey = null;
+      if (wasPlaying) voicePlay(); else voiceChanged();
+      return;
     }
+    const buf = await Voice.ctx.decodeAudioData(bytes);
     if (Voice.key !== key) return; // the person has moved on
     if (buf.duration > VOICE_FALLBACK_MAX_SECONDS) throw new Error('too long');
     Voice.buf = buf; Voice.dur = buf.duration; Voice.mode = 'webaudio';
@@ -6105,6 +6168,9 @@ function clearAudioUrls() {
   voiceStop();
   for (const url of audioUrls.values()) URL.revokeObjectURL(url);
   audioUrls.clear();
+  for (const url of decodedAmrUrls.values()) URL.revokeObjectURL(url);
+  decodedAmrUrls.clear();
+  decodedAmrPending.clear();
 }
 
 function toggleClipPlayback(id) {
@@ -6127,7 +6193,9 @@ function openClipDialog(id) {
   ].filter(Boolean).join(' \u00b7 ');
   const problem = document.getElementById('clip-error');
   problem.hidden = true;
-  try { audioUrlSync(id); } catch (e) { problem.hidden = false; }
+  if (!(window.KSAmr && KSAmr.isAmrClip(clip))) {
+    try { audioUrlSync(id); } catch (e) { problem.hidden = false; }
+  }
   renderVoiceViews();
   show('overlay-clip');
   if (!(clip.dur > 0)) ensureClipDuration(id).then(() => { if (clipDialogId === id) renderVoiceViews(); });
@@ -6166,6 +6234,8 @@ function deleteClip(id) {
   voiceStopIf('clip:' + id);
   const oldUrl = audioUrls.get(id);
   if (oldUrl) { URL.revokeObjectURL(oldUrl); audioUrls.delete(id); }
+  const oldWavUrl = decodedAmrUrls.get(id);
+  if (oldWavUrl) { URL.revokeObjectURL(oldWavUrl); decodedAmrUrls.delete(id); }
   delete editorAudio[id];
   hide('overlay-clip');
   updateSizeMeter();

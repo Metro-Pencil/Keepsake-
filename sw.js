@@ -4,7 +4,7 @@
 // stuck on an old cached version forever. See the "Force refresh" button
 // in Settings for a manual way out of that if a deploy forgets to.
 const CACHE_PREFIX = 'keepsake-shell-';
-const CACHE_NAME = CACHE_PREFIX + 'v42';
+const CACHE_NAME = CACHE_PREFIX + 'v43';
 const DECODER_CACHE = 'keepsake-amr-decoder-v1';
 const CRITICAL_FILES = [
   './',
@@ -18,6 +18,7 @@ const CRITICAL_FILES = [
   './devices.js',
   './offline.js',
   './amr.js',
+  './amr-worker.js',
 ];
 const OPTIONAL_FILES = [
   './manifest.json',

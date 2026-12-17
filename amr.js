@@ -4,8 +4,9 @@
  *
  * - Duration probing is 100% pure JS (RFC 4867 / 3GPP TS 26.201 & TS 26.101),
  *   runs in <1 ms, and works completely offline.
- * - Audio decoding uses opencore-amr compiled to WebAssembly (@audio/amr-decode),
- *   loaded on demand and cached by the service worker for offline playback.
+ * - Audio decoding runs in a dedicated module Web Worker (amr-worker.js) so
+ *   long call recordings (30+ minutes) never freeze the UI, outputting a
+ *   16-bit PCM WAV Blob played by the browser's native <audio> element.
  */
 (function (root) {
   'use strict';
@@ -18,12 +19,9 @@
   const WB_FRAME_SIZES = [18, 24, 33, 37, 41, 47, 51, 59, 61, 6, 0, 0, 0, 0, 1, 1];
   const NB_FRAME_SIZES = [13, 14, 16, 18, 20, 21, 27, 32, 6, 6, 6, 6, 0, 0, 0, 1];
 
-  const DECODER_URLS = [
-    'https://cdn.jsdelivr.net/npm/@audio/amr-decode@1.0.0/+esm',
-    'https://esm.sh/@audio/amr-decode@1.0.0',
-  ];
-
-  let decoderPromise = null;
+  let worker = null;
+  let nextReqId = 1;
+  const pending = new Map();
 
   function toU8(input) {
     if (!input) return null;
@@ -97,7 +95,6 @@
               if (t5 !== 'stbl') return;
               iterBoxes(bytes, s5, e5, (t6, s6, e6) => {
                 if (t6 === 'stsd' && s6 + 16 <= e6) {
-                  // FullBox: 4 bytes version/flags, 4 bytes entry_count, then sample entry boxes
                   iterBoxes(bytes, s6 + 8, e6, (codec) => {
                     if (codec === 'sawb') { kind = 'wb'; return false; }
                     if (codec === 'samr') { kind = 'nb'; return false; }
@@ -194,7 +191,6 @@
     const mime = m ? m[1].toLowerCase() : '';
     if (mime === 'audio/amr-wb' || mime === 'audio/amr' || mime === 'audio/3gpp' || mime === 'audio/3gpp2') return true;
     if (/\.(awb|amr|3gp|3gpp)$/i.test(clip.name || '')) return true;
-    // Peek at the first 12 bytes of base64 payload for #!AMR-WB\n or #!AMR\n even if MIME was normalized to audio/mpeg.
     const comma = clip.data.indexOf(',');
     if (comma > 0) {
       try {
@@ -223,44 +219,68 @@
     return frames > 0 ? frames * 0.02 : 0;
   }
 
-  function loadDecoder() {
-    if (decoderPromise) return decoderPromise;
-    decoderPromise = (async () => {
-      let lastErr = null;
-      for (const url of DECODER_URLS) {
-        try {
-          const mod = await import(url);
-          const fn = (mod && typeof mod.default === 'function' && mod.default)
-            || (mod && typeof mod.decode === 'function' && mod.decode)
-            || (typeof mod === 'function' ? mod : null);
-          if (fn) return fn;
-        } catch (e) {
-          lastErr = e;
-        }
+  function ensureWorker() {
+    if (worker) return worker;
+    if (typeof root.Worker !== 'function') throw new Error('Web Workers unavailable');
+    const w = new root.Worker('./amr-worker.js', { type: 'module' });
+    w.onmessage = (ev) => {
+      const msg = ev.data || {};
+      const entry = pending.get(msg.id);
+      if (!entry) return;
+      if (msg.type === 'progress') {
+        if (entry.onProgress) entry.onProgress(msg.pct);
+        return;
       }
-      decoderPromise = null;
-      const err = new Error('AMR decoder unavailable offline');
-      err.decoderLoadFailed = true;
-      err.cause = lastErr;
-      throw err;
-    })();
-    return decoderPromise;
+      pending.delete(msg.id);
+      if (msg.ok) {
+        entry.resolve(msg);
+      } else {
+        const err = new Error(msg.error || 'AMR decode failed');
+        if (msg.decoderLoadFailed) err.decoderLoadFailed = true;
+        entry.reject(err);
+      }
+    };
+    w.onerror = (ev) => {
+      worker = null;
+      const err = new Error((ev && ev.message) || 'AMR worker failed');
+      for (const [, entry] of pending) entry.reject(err);
+      pending.clear();
+    };
+    worker = w;
+    return w;
   }
 
-  async function decodeToAudioBuffer(input, audioCtx) {
+  // Decodes AMR-WB / AMR-NB (or .3gp/.m4a wrapping sawb/samr) in the Web Worker
+  // and returns { blob: Blob('audio/wav'), duration: number }.
+  async function decodeToWavBlob(input, onProgress) {
     const norm = normalizeAmr(input);
     if (!norm) throw new Error('Not an AMR/AWB audio file');
-    if (!audioCtx) throw new Error('AudioContext unavailable');
-    const decode = await loadDecoder();
-    const decoded = await decode(norm.bytes);
-    if (!decoded || !decoded.channelData) throw new Error('AMR decode returned empty audio');
-    const samples = Array.isArray(decoded.channelData) ? decoded.channelData[0] : decoded.channelData;
-    if (!samples || !samples.length) throw new Error('AMR decode produced no samples');
-    const sampleRate = decoded.sampleRate || (norm.kind === 'wb' ? 16000 : 8000);
-    const buf = audioCtx.createBuffer(1, samples.length, sampleRate);
-    if (typeof buf.copyToChannel === 'function') buf.copyToChannel(samples, 0);
-    else buf.getChannelData(0).set(samples);
-    return buf;
+    const w = ensureWorker();
+    const id = nextReqId++;
+    // Copy into a standalone ArrayBuffer so we can transfer it zero-copy to the worker.
+    const copy = new Uint8Array(norm.bytes.byteLength);
+    copy.set(norm.bytes);
+    const res = await new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject, onProgress });
+      w.postMessage({ id, type: 'decode', kind: norm.kind, bytes: copy.buffer }, [copy.buffer]);
+    });
+    return {
+      blob: new Blob([res.wav], { type: 'audio/wav' }),
+      duration: res.duration || probeDuration(norm.bytes),
+    };
+  }
+
+  function preload() {
+    try {
+      const w = ensureWorker();
+      const id = nextReqId++;
+      return new Promise((resolve) => {
+        pending.set(id, { resolve: () => resolve(true), reject: () => resolve(false) });
+        w.postMessage({ id, type: 'preload' });
+      });
+    } catch (e) {
+      return Promise.resolve(false);
+    }
   }
 
   root.KSAmr = {
@@ -268,7 +288,7 @@
     isAmrClip,
     normalizeAmr,
     probeDuration,
-    decodeToAudioBuffer,
-    preload: () => loadDecoder().catch(() => {}),
+    decodeToWavBlob,
+    preload,
   };
 })(typeof window !== 'undefined' ? window : globalThis);
