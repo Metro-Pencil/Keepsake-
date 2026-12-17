@@ -5660,9 +5660,138 @@ function mp3NameFor(name) {
   return base ? base + '.mp3' : '';
 }
 
+let editorActivityTimer = 0;
+function editorActivitySet(label, fraction) {
+  clearTimeout(editorActivityTimer);
+  const bar = document.getElementById('editor-activity');
+  if (!bar) return;
+  bar.classList.remove('done');
+  bar.classList.add('show');
+  const lbl = document.getElementById('editor-activity-label');
+  if (lbl) lbl.textContent = label || 'Working\u2026';
+  const track = document.getElementById('editor-activity-track');
+  const fill = document.getElementById('editor-activity-fill');
+  if (track && fill) {
+    if (typeof fraction === 'number' && isFinite(fraction)) {
+      track.classList.remove('indeterminate');
+      fill.style.width = `${Math.max(2, Math.min(100, Math.round(fraction * 100)))}%`;
+    } else {
+      track.classList.add('indeterminate');
+      fill.style.width = '';
+    }
+  }
+}
+
+function editorActivityDone(label) {
+  clearTimeout(editorActivityTimer);
+  const bar = document.getElementById('editor-activity');
+  if (!bar) return;
+  bar.classList.add('show', 'done');
+  const lbl = document.getElementById('editor-activity-label');
+  if (lbl) lbl.textContent = label || 'Done';
+  const track = document.getElementById('editor-activity-track');
+  const fill = document.getElementById('editor-activity-fill');
+  if (track) track.classList.remove('indeterminate');
+  if (fill) fill.style.width = '100%';
+  editorActivityTimer = setTimeout(() => { bar.classList.remove('show', 'done'); }, 2600);
+}
+
+function editorActivityHide(delayMs) {
+  clearTimeout(editorActivityTimer);
+  const bar = document.getElementById('editor-activity');
+  if (!bar) return;
+  if (delayMs > 0) {
+    editorActivityTimer = setTimeout(() => { bar.classList.remove('show', 'done'); }, delayMs);
+  } else {
+    bar.classList.remove('show', 'done');
+  }
+}
+
+const clipConvState = new Map(); // id -> { status, pct, stage, index, total }
+let clipBatchState = null;       // { done, total, currentId }
+
+function setClipConvState(id, patch) {
+  const prev = clipConvState.get(id) || {};
+  const next = { ...prev, ...patch };
+  clipConvState.set(id, next);
+  // Update the inline chip visual fill while converting
+  document.querySelectorAll(`#editor-body .audio-chip[data-id="${id}"]`).forEach((chip) => {
+    const active = next.status === 'converting';
+    chip.classList.toggle('is-converting', active);
+    chip.style.setProperty('--conv', active ? `${Math.max(0, Math.min(100, next.pct || 0))}%` : '0%');
+  });
+  if (clipDialogId === id) renderClipConvUI(id);
+}
+
+function renderClipConvUI(id) {
+  const box = document.getElementById('clip-conv');
+  if (!box) return;
+  const st = clipConvState.get(id);
+  const clip = editorAudio[id];
+  const isAmr = !!(clip && window.KSAmr && KSAmr.isAmrClip(clip));
+  if (!st && !isAmr) { box.hidden = true; return; }
+
+  const lbl = document.getElementById('clip-conv-label');
+  const pctEl = document.getElementById('clip-conv-pct');
+  const track = document.getElementById('clip-conv-track');
+  const fill = document.getElementById('clip-conv-fill');
+
+  box.hidden = false;
+  box.classList.toggle('is-done', !!(st && st.status === 'done'));
+
+  if (st && st.status === 'done') {
+    lbl.textContent = 'Converted to MP3 \u2713';
+    pctEl.textContent = '100%';
+    track.classList.remove('indeterminate');
+    track.setAttribute('aria-valuenow', '100');
+    fill.style.width = '100%';
+    return;
+  }
+
+  if (st && st.status === 'converting') {
+    const pct = Math.max(0, Math.min(100, Math.round(st.pct || 0)));
+    const isDecoding = st.stage === 'decoding' && pct < 15;
+    lbl.textContent = isDecoding ? 'Decoding AWB audio\u2026' : 'Converting to MP3\u2026';
+    pctEl.textContent = isDecoding ? '\u2026' : `${pct}%`;
+    track.classList.toggle('indeterminate', isDecoding);
+    track.setAttribute('aria-valuenow', String(pct));
+    fill.style.width = isDecoding ? '' : `${Math.max(4, pct)}%`;
+    return;
+  }
+
+  if (st && st.status === 'error') {
+    lbl.textContent = st.message || 'Couldn\u2019t convert to MP3 yet';
+    pctEl.textContent = '';
+    track.classList.remove('indeterminate');
+    track.setAttribute('aria-valuenow', '0');
+    fill.style.width = '0%';
+    return;
+  }
+
+  // Queued / waiting in batch
+  const batch = clipBatchState;
+  if (batch && batch.total > 1) {
+    const frac = Math.round((batch.done / batch.total) * 100);
+    lbl.textContent = `Queued for MP3 conversion (${batch.done} of ${batch.total} done)`;
+    pctEl.textContent = `${frac}%`;
+    track.classList.remove('indeterminate');
+    track.setAttribute('aria-valuenow', String(frac));
+    fill.style.width = `${Math.max(4, frac)}%`;
+  } else {
+    lbl.textContent = 'Queued for MP3 conversion\u2026';
+    pctEl.textContent = '';
+    track.classList.add('indeterminate');
+    track.setAttribute('aria-valuenow', '0');
+    fill.style.width = '';
+  }
+}
+
 let autoConvertToken = 0;
 
 function hydrateAudioChips(root) {
+  clipConvState.clear();
+  clipBatchState = null;
+  editorActivityHide(0);
   const amrIds = [];
   root.querySelectorAll('ks-audio').forEach((el) => {
     const id = el.getAttribute('data-id');
@@ -5676,6 +5805,10 @@ function hydrateAudioChips(root) {
   if (amrIds.length && window.KSAmr) {
     const targetNoteId = editingNoteId;
     const myToken = ++autoConvertToken;
+    clipBatchState = { done: 0, total: amrIds.length, currentId: null };
+    for (let i = 0; i < amrIds.length; i++) {
+      clipConvState.set(amrIds[i], { status: 'queued', pct: 0, index: i + 1, total: amrIds.length });
+    }
     (async () => {
       // First fill in any missing durations quickly (1 clip per tick) so chips show real lengths right away.
       for (const id of amrIds) {
@@ -5701,19 +5834,30 @@ function hydrateAudioChips(root) {
         if (editingNoteId !== targetNoteId || autoConvertToken !== myToken) break;
         const id = amrIds[i];
         const clip = editorAudio[id];
-        if (!clip || !KSAmr.isAmrClip(clip)) continue;
-        const label = `Converting audio ${i + 1} of ${amrIds.length} to MP3`;
+        if (!clip || !KSAmr.isAmrClip(clip)) {
+          if (clipBatchState) clipBatchState.done = i + 1;
+          continue;
+        }
+        if (clipBatchState) { clipBatchState.done = i; clipBatchState.currentId = id; }
+        if (clipDialogId && clipDialogId !== id) renderClipConvUI(clipDialogId);
+        const label = `Converting clip ${i + 1} of ${amrIds.length} to MP3`;
+        editorActivitySet(`${label} \u00b7 0%`, i / amrIds.length);
         syncBarSet(`${label} \u00b7 0%`, i / amrIds.length);
         try {
-          await convertClipInPlaceToMp3(id, (pct) => {
+          await convertClipInPlaceToMp3(id, (pct, stage) => {
             if (editingNoteId === targetNoteId && autoConvertToken === myToken) {
-              syncBarSet(`${label} \u00b7 ${pct}%`, (i + pct / 100) / amrIds.length);
+              const txt = stage === 'decoding' && pct < 15 ? `${label} \u00b7 decoding\u2026` : `${label} \u00b7 ${pct}%`;
+              editorActivitySet(txt, (i + pct / 100) / amrIds.length);
+              syncBarSet(txt, (i + pct / 100) / amrIds.length);
             }
           });
           converted++;
+          if (clipBatchState) clipBatchState.done = i + 1;
+          if (clipDialogId && clipDialogId !== id) renderClipConvUI(clipDialogId);
         } catch (e) {
           failed++;
           if (e && e.decoderLoadFailed) {
+            editorActivityHide(300);
             syncBarHideSoon(300);
             toast('Connect once to convert AWB/AMR clips to MP3.');
             return;
@@ -5721,10 +5865,14 @@ function hydrateAudioChips(root) {
         }
       }
       if (editingNoteId !== targetNoteId || autoConvertToken !== myToken) return;
+      clipBatchState = null;
       if (converted > 0) {
-        syncBarSuccess(converted === 1 ? 'Converted 1 clip to MP3 \u2014 saving\u2026' : `Converted ${converted} clips to MP3 \u2014 saving\u2026`);
+        const doneMsg = converted === 1 ? 'Converted 1 clip to MP3 \u2014 saving\u2026' : `Converted ${converted} clips to MP3 \u2014 saving\u2026`;
+        editorActivityDone(doneMsg);
+        syncBarSuccess(doneMsg);
         onEditorContentChanged();
       } else if (failed > 0) {
+        editorActivityHide(300);
         syncBarHideSoon(300);
       }
     })();
@@ -5866,12 +6014,28 @@ async function convertClipInPlaceToMp3(id, onProgress) {
     return { url: audioUrlSync(id), duration: clip.dur || 0 };
   }
   const targetNoteId = editingNoteId;
+  setClipConvState(id, { status: 'converting', pct: 0, stage: 'decoding' });
   const p = (async () => {
     const cur = editorAudio[id];
     if (!cur) throw new Error('missing');
     const comma = cur.data.indexOf(',');
     const bytes = b64ToBytes(cur.data.slice(comma + 1));
-    const { blob, duration } = await KSAmr.convertAmrToMp3(bytes, { onProgress });
+    let blob, duration;
+    try {
+      ({ blob, duration } = await KSAmr.convertAmrToMp3(bytes, {
+        onProgress: (pct, stage) => {
+          setClipConvState(id, { status: 'converting', pct, stage });
+          if (onProgress) onProgress(pct, stage);
+        },
+      }));
+    } catch (err) {
+      setClipConvState(id, {
+        status: 'error',
+        pct: 0,
+        message: err && err.decoderLoadFailed ? 'Connect once to load the MP3 converter.' : 'Conversion failed — tap Play to retry.',
+      });
+      throw err;
+    }
     const mp3DataUrl = await readFileAsDataURL(blob);
     const finalDur = duration > 0 ? duration : (cur.dur || 0);
     const url = URL.createObjectURL(blob);
@@ -5893,6 +6057,7 @@ async function convertClipInPlaceToMp3(id, onProgress) {
           fmtDur(finalDur), formatBytes(estimateImageBytes(mp3DataUrl)), 'MP3', editorAudio[id].name,
         ].filter(Boolean).join(' \u00b7 ');
       }
+      setClipConvState(id, { status: 'done', pct: 100, stage: 'done' });
       updateSizeMeter();
       onEditorContentChanged();
     } else {
@@ -6005,8 +6170,14 @@ function voicePlay() {
     if (p && p.catch) p.catch(() => {});
     Voice.playing = true;
     voiceChanged();
-    toast('Converting clip to MP3\u2026');
-    convertClipInPlaceToMp3(clipId).then(({ url, duration }) => {
+    editorActivitySet('Converting clip to MP3\u2026', null);
+    convertClipInPlaceToMp3(clipId, (pct, stage) => {
+      if (Voice.key === key) {
+        const txt = stage === 'decoding' && pct < 15 ? 'Decoding AWB audio\u2026' : `Converting clip to MP3 \u00b7 ${pct}%`;
+        editorActivitySet(txt, stage === 'decoding' && pct < 15 ? null : pct / 100);
+      }
+    }).then(({ url, duration }) => {
+      editorActivityDone('Converted to MP3');
       if (Voice.key !== key) return;
       Voice.src.url = url;
       Voice.src.isAmr = false;
@@ -6018,6 +6189,7 @@ function voicePlay() {
       if (Voice.key !== key) return;
       Voice.playing = false;
       voiceChanged();
+      editorActivityHide(300);
       toast(e && e.decoderLoadFailed
         ? 'Connect once to load the MP3 converter, then it will work offline.'
         : 'This browser can\u2019t play this clip. Open \u22ef and use Download to listen elsewhere.');
@@ -6264,6 +6436,7 @@ function openClipDialog(id) {
   if (!(window.KSAmr && KSAmr.isAmrClip(clip))) {
     try { audioUrlSync(id); } catch (e) { problem.hidden = false; }
   }
+  renderClipConvUI(id);
   renderVoiceViews();
   show('overlay-clip');
   if (!(clip.dur > 0)) ensureClipDuration(id).then(() => { if (clipDialogId === id) renderVoiceViews(); });
@@ -6651,12 +6824,17 @@ async function attachAudioFiles(files) {
       const alreadyMp3 = !isAmr && (ext === 'mp3' || /^audio\/(mpeg|mp3)$/i.test(file.type || ''));
       if (window.KSAmr && (!alreadyMp3 || mode === 'compressed')) {
         const base = `Converting audio ${n + 1} of ${files.length} to MP3 \u00b7 ${file.name}`;
+        editorActivitySet(`${base} \u00b7 0%`, 0);
         syncBarSet(`${base} \u00b7 0%`, 0);
         try {
           const targetKbps = mode === 'compressed' ? 32 : undefined;
           const conv = await KSAmr.convertAnyToMp3(rawBuf, {
             kbps: targetKbps,
-            onProgress: (pct) => syncBarSet(`${base} \u00b7 ${pct}%`, pct / 100),
+            onProgress: (pct, stage) => {
+              const txt = stage === 'decoding' && pct < 15 ? `${base} \u00b7 decoding\u2026` : `${base} \u00b7 ${pct}%`;
+              editorActivitySet(txt, pct / 100);
+              syncBarSet(txt, pct / 100);
+            },
           });
           if (editingNoteId !== targetNoteId) break;
           if (conv && conv.blob && conv.blob.size > 0) {
@@ -6694,9 +6872,12 @@ async function attachAudioFiles(files) {
     } catch (e) { unreadable++; }
   }
   if (audioResults.length) {
-    syncBarSuccess(audioResults.length === 1 ? `Converted to MP3: ${audioResults[0]}` : `Converted ${audioResults.length} audio files to MP3`);
-  } else if (mode === 'compressed') {
-    syncBarHideSoon(300);
+    const doneMsg = audioResults.length === 1 ? `Converted to MP3: ${audioResults[0]}` : `Converted ${audioResults.length} audio files to MP3`;
+    editorActivityDone(doneMsg);
+    syncBarSuccess(doneMsg);
+  } else {
+    editorActivityHide(300);
+    if (mode === 'compressed') syncBarHideSoon(300);
   }
   if (refused) toast(refused === 1 ? `A file wasn\u2019t added \u2014 it would push this note over ${limitWord()}` : `${refused} files weren\u2019t added \u2014 they would push this note over ${limitWord()}`);
   else if (unreadable) toast(unreadable === 1 ? 'Couldn\u2019t read that file as audio' : `Couldn\u2019t read ${unreadable} of those files as audio`);

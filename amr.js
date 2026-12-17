@@ -224,7 +224,7 @@
       const entry = pending.get(msg.id);
       if (!entry) return;
       if (msg.type === 'progress') {
-        if (entry.onProgress) entry.onProgress(msg.pct);
+        if (entry.onProgress) entry.onProgress(msg.pct, msg.stage || 'encoding');
         return;
       }
       pending.delete(msg.id);

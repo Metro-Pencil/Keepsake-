@@ -2731,13 +2731,64 @@
     white-space: nowrap;
   }
   .editor-activity-track {
-    flex: 0 1 120px;
-    min-width: 64px;
-    height: 4px;
+    flex: 0 1 140px;
+    min-width: 80px;
+    height: 6px;
     background: var(--line);
     border-radius: 999px;
     overflow: hidden;
     position: relative;
+  }
+  .clip-conv {
+    margin: 12px 0 14px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: var(--card-2);
+    border: 1px solid var(--line);
+  }
+  .clip-conv-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 0.8125rem;
+    font-weight: 500;
+    color: var(--ink-soft);
+    margin-bottom: 8px;
+  }
+  .clip-conv-pct {
+    font-variant-numeric: tabular-nums;
+    color: var(--pine);
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+  .clip-conv-track {
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--line);
+    overflow: hidden;
+    position: relative;
+  }
+  .clip-conv-fill {
+    height: 100%;
+    width: 0%;
+    border-radius: 999px;
+    background: var(--pine);
+    transition: width 0.18s ease;
+  }
+  .clip-conv-track.indeterminate .clip-conv-fill {
+    width: 35% !important;
+    position: absolute;
+    animation: sync-indeterminate 1.1s ease-in-out infinite;
+  }
+  .clip-conv.is-done .clip-conv-label,
+  .clip-conv.is-done .clip-conv-pct {
+    color: var(--pine);
+  }
+  .audio-chip.is-converting {
+    border-color: var(--pine);
+    background: linear-gradient(90deg, rgba(33, 66, 58, 0.12) var(--conv, 0%), var(--card-2) var(--conv, 0%));
   }
   .editor-activity-fill {
     height: 100%;
@@ -3135,6 +3186,15 @@
         <button type="button" class="mp-play" aria-label="Play"></button>
         <input type="range" class="mp-seek" min="0" max="1000" step="1" value="0" aria-label="Playback position" disabled>
         <span class="mp-time"><span class="mp-pos">0:00</span> / <span class="mp-dur">–:––</span></span>
+      </div>
+      <div class="clip-conv" id="clip-conv" hidden>
+        <div class="clip-conv-head">
+          <span class="clip-conv-label" id="clip-conv-label">Converting to MP3…</span>
+          <span class="clip-conv-pct" id="clip-conv-pct">0%</span>
+        </div>
+        <div class="clip-conv-track" id="clip-conv-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <div class="clip-conv-fill" id="clip-conv-fill"></div>
+        </div>
       </div>
       <p class="rec-error" id="clip-error" role="alert" hidden>This browser can’t play this clip. Use “Download this clip” to listen to it elsewhere.</p>
       <div class="btn-row">

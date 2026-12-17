@@ -6,6 +6,11 @@ All notable changes to this project are recorded here, following
 small — gets a version bump. If the version number hasn't moved,
 nothing changed; that's the whole point of keeping one.
 
+## v1.16.14 — 2026-12-18
+
+- **Visible live MP3 conversion progress bars inside the note editor and clip options (`···`) dialog.** Wired the in-editor `#editor-activity` bar right below the top bar so batch and single-clip MP3 conversions show live percentage progress while you're inside a note (instead of only on the main screen behind the editor), added a dedicated MP3 conversion status and progress bar inside the `···` audio clip dialog (showing Decoding, Converting %, Queued position, or Converted ✓), and added subtle fill progress directly on the actively converting audio chip.
+- Service worker cache v45.
+
 ## v1.16.13 — 2026-12-18
 
 - **Fixed 10-second truncation on `.awb`/`.amr` clips and added automatic MP3 conversion & permanent saving.** Switched `amr-worker.js` to full-file AMR decoding (fixing the 500-frame/10-second chunk cutoff) and wired in `@breezystack/lamejs` MP3 encoding off the main thread. Opening any note with existing `.awb`/`.amr`/`.3gp` clips now automatically converts them to compact, universally playable `.mp3` files and saves them back to the note, and all newly imported non-MP3 audio files are automatically converted to `.mp3` on import.

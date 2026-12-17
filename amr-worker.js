@@ -112,7 +112,7 @@ async function encodeInt16ToMp3(leftI16, rightI16, sampleRate, kbps, onProgress)
     }
     if (onProgress) {
       const pct = Math.round((end / total) * 100);
-      if (pct !== lastPct && (pct === 100 || pct - lastPct >= 10)) {
+      if (pct !== lastPct && (pct === 100 || pct - lastPct >= 5)) {
         lastPct = pct;
         onProgress(pct);
       }
@@ -141,9 +141,11 @@ self.onmessage = async (ev) => {
     try {
       const bytes = new Uint8Array(msg.bytes);
       const kind = msg.kind || 'wb';
+      self.postMessage({ id: msg.id, type: 'progress', pct: 0, stage: 'decoding' });
       const decodeFn = await loadAmrMod();
       // Whole-file decode inside worker: decodes 100% of the recording with zero truncation.
       const decoded = await decodeFn(bytes);
+      self.postMessage({ id: msg.id, type: 'progress', pct: 15, stage: 'encoding' });
       if (!decoded || !decoded.channelData) throw new Error('AMR decode returned empty audio');
       const f32 = Array.isArray(decoded.channelData) ? decoded.channelData[0] : decoded.channelData;
       if (!f32 || !f32.length) throw new Error('AMR decode produced no samples');
@@ -151,7 +153,7 @@ self.onmessage = async (ev) => {
       const kbps = msg.kbps || (sampleRate <= 8000 ? 24 : 32);
       const i16 = floatToInt16(f32);
       const mp3 = await encodeInt16ToMp3(i16, null, sampleRate, kbps, (pct) => {
-        self.postMessage({ id: msg.id, type: 'progress', pct });
+        self.postMessage({ id: msg.id, type: 'progress', pct: 15 + Math.round(pct * 0.85), stage: 'encoding' });
       });
       self.postMessage(
         { id: msg.id, ok: true, mp3: mp3.buffer, duration: i16.length / sampleRate },
@@ -175,7 +177,7 @@ self.onmessage = async (ev) => {
       const sampleRate = msg.sampleRate || 44100;
       const kbps = msg.kbps || (sampleRate <= 16000 ? 32 : 96);
       const mp3 = await encodeInt16ToMp3(left, right, sampleRate, kbps, (pct) => {
-        self.postMessage({ id: msg.id, type: 'progress', pct });
+        self.postMessage({ id: msg.id, type: 'progress', pct, stage: 'encoding' });
       });
       self.postMessage(
         { id: msg.id, ok: true, mp3: mp3.buffer, duration: left.length / sampleRate },
