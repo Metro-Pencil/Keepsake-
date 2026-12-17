@@ -6,6 +6,11 @@ All notable changes to this project are recorded here, following
 small — gets a version bump. If the version number hasn't moved,
 nothing changed; that's the whole point of keeping one.
 
+## v1.16.11 — 2026-12-17
+
+- **In-app playback and duration support for AMR-WB (`.awb`), AMR-NB (`.amr`), and `.3gp` call recordings.** Added `amr.js` (`KSAmr`) with instant pure-JS frame-header duration probing (so clips show real lengths instead of `–:––`), ISO-BMFF `.3gp`/`.m4a` `sawb`/`samr` container extraction, and on-demand WebAssembly decoding (`@audio/amr-decode`, cached by the service worker for offline playback) wired directly into Keepsake's Web Audio player.
+- Service worker cache v42.
+
 ## v1.16.10 — 2026-12-16
 
 - **Fixed false "Conflict: edited on another device" errors on the same device.** Each device now stamps its persistent client ID (`updatedBy`) on saved note metadata so retries, queued edits, and interrupted saves from the same device never falsely conflict with themselves while genuine multi-device edits are still protected. Also fixed stale `baseRev`/`baseUpdatedAt` propagation across queued mid-flight edits, `synthesizeMeta()`, `flushOutbox()`, and note reopens.

@@ -4769,6 +4769,7 @@ const FORCE_REFRESH_SHELL_FILES = [
   './player.js',
   './devices.js',
   './offline.js',
+  './amr.js',
   './manifest.json',
   './icon-192.png',
   './icon-512.png',
@@ -5586,10 +5587,12 @@ const AUDIO_EXT = {
   'audio/webm': 'webm', 'video/webm': 'webm', 'audio/ogg': 'ogg', 'audio/opus': 'opus', 'audio/mp4': 'm4a',
   'audio/x-m4a': 'm4a', 'audio/m4a': 'm4a', 'audio/aac': 'aac', 'audio/mpeg': 'mp3', 'audio/mp3': 'mp3',
   'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/wave': 'wav', 'audio/flac': 'flac', 'audio/x-flac': 'flac',
+  'audio/amr-wb': 'awb', 'audio/amr': 'amr', 'audio/3gpp': '3gp', 'audio/3gpp2': '3g2',
 };
 const EXT_MIME = {
   mp3: 'audio/mpeg', m4a: 'audio/mp4', aac: 'audio/aac', wav: 'audio/wav', ogg: 'audio/ogg', oga: 'audio/ogg',
   opus: 'audio/ogg', flac: 'audio/flac', webm: 'audio/webm', weba: 'audio/webm',
+  awb: 'audio/amr-wb', amr: 'audio/amr', '3gp': 'audio/3gpp', '3gpp': 'audio/3gpp',
 };
 
 function newAudioId() {
@@ -5652,10 +5655,26 @@ function audioChipHTML(id) {
 }
 
 function hydrateAudioChips(root) {
+  let hasAmr = false;
   root.querySelectorAll('ks-audio').forEach((el) => {
+    const id = el.getAttribute('data-id');
+    const clip = editorAudio[id];
+    if (clip && window.KSAmr && KSAmr.isAmrClip(clip)) {
+      hasAmr = true;
+      if (!(clip.dur > 0)) {
+        try {
+          const comma = clip.data.indexOf(',');
+          if (comma > 0) {
+            const d = KSAmr.probeDuration(b64ToBytes(clip.data.slice(comma + 1)));
+            if (d > 0) clip.dur = d;
+          }
+        } catch (e) { /* leave unknown */ }
+      }
+    }
     el.setAttribute('contenteditable', 'false');
-    el.innerHTML = audioChipHTML(el.getAttribute('data-id'));
+    el.innerHTML = audioChipHTML(id);
   });
+  if (hasAmr && window.KSAmr && navigator.onLine) KSAmr.preload();
 }
 
 function insertAudioChip(id) {
@@ -5787,6 +5806,7 @@ function voiceSourceForClip(id) {
   return {
     url: audioUrlSync(id),
     dur: clip.dur || 0,
+    isAmr: !!(window.KSAmr && KSAmr.isAmrClip(clip)),
     bytes: async () => b64ToBytes(clip.data.slice(clip.data.indexOf(',') + 1)).buffer,
   };
 }
@@ -5864,6 +5884,12 @@ function voiceToggle(key, getSource) {
 
 function voicePlay() {
   if (Voice.mode === 'webaudio') { voicePlayBuffer(); return; }
+  if (Voice.src && Voice.src.isAmr && window.KSAmr) {
+    Voice.playing = true;
+    voiceChanged();
+    voiceFallback('amr');
+    return;
+  }
   const el = voiceEnsureEl();
   if (Voice.loadedKey !== Voice.key) { el.src = Voice.src.url; Voice.loadedKey = Voice.key; el.load(); }
   if (Voice.ended) { try { el.currentTime = 0; } catch (e) { /* not seekable yet */ } Voice.ended = false; }
@@ -5905,7 +5931,20 @@ async function voiceFallback(reason) {
     if (!Voice.ctx) throw new Error('no web audio');
     const bytes = await Voice.src.bytes();
     if (bytes.byteLength > VOICE_FALLBACK_MAX_BYTES) throw new Error('too big');
-    const buf = await Voice.ctx.decodeAudioData(bytes);
+    let buf;
+    if (window.KSAmr && (Voice.src.isAmr || KSAmr.isAmrBytes(bytes))) {
+      buf = await KSAmr.decodeToAudioBuffer(bytes, Voice.ctx);
+    } else {
+      try {
+        buf = await Voice.ctx.decodeAudioData(bytes);
+      } catch (nativeErr) {
+        if (window.KSAmr && KSAmr.isAmrBytes(bytes)) {
+          buf = await KSAmr.decodeToAudioBuffer(bytes, Voice.ctx);
+        } else {
+          throw nativeErr;
+        }
+      }
+    }
     if (Voice.key !== key) return; // the person has moved on
     if (buf.duration > VOICE_FALLBACK_MAX_SECONDS) throw new Error('too long');
     Voice.buf = buf; Voice.dur = buf.duration; Voice.mode = 'webaudio';
@@ -5916,7 +5955,9 @@ async function voiceFallback(reason) {
     if (Voice.key === key) {
       Voice.playing = false;
       voiceChanged();
-      toast('This browser can\u2019t play this clip. Open \u22ef and use Download to listen elsewhere.');
+      toast(e && e.decoderLoadFailed
+        ? 'Connect once to load the AWB/AMR audio player, then it will work offline.'
+        : 'This browser can\u2019t play this clip. Open \u22ef and use Download to listen elsewhere.');
     }
   } finally {
     Voice.fallingBack = false;
@@ -5983,7 +6024,12 @@ async function ensureClipDuration(id) {
   const clip = editorAudio[id];
   if (!clip || clip.dur > 0) return;
   try {
-    const d = await probeAudioDuration(audioUrlSync(id));
+    let d = 0;
+    if (window.KSAmr && KSAmr.isAmrClip(clip)) {
+      const comma = clip.data.indexOf(',');
+      if (comma > 0) d = KSAmr.probeDuration(b64ToBytes(clip.data.slice(comma + 1)));
+    }
+    if (!(d > 0)) d = await probeAudioDuration(audioUrlSync(id));
     if (d > 0) voiceLearnDuration('clip:' + id, d);
   } catch (e) { /* the length just stays unknown */ }
 }
@@ -6481,9 +6527,15 @@ async function attachAudioFiles(files) {
         data = data.replace(/^data:[^;,]*/, 'data:' + mime.split(';')[0]);
       }
       if (editingNoteId !== targetNoteId) break;
-      const url = URL.createObjectURL(file);
-      const dur = await probeAudioDuration(url);
-      URL.revokeObjectURL(url);
+      let dur = 0;
+      if (window.KSAmr) {
+        try { dur = KSAmr.probeDuration(await file.arrayBuffer()); } catch (e) { dur = 0; }
+      }
+      if (!(dur > 0)) {
+        const url = URL.createObjectURL(file);
+        dur = await probeAudioDuration(url);
+        URL.revokeObjectURL(url);
+      }
       if (editingNoteId !== targetNoteId) break;
       if (!canFitMedia(data.length + 4).ok) { refused++; continue; }
       addAudioClip({ data, dur, name });
