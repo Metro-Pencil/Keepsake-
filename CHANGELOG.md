@@ -6,6 +6,11 @@ All notable changes to this project are recorded here, following
 small — gets a version bump. If the version number hasn't moved,
 nothing changed; that's the whole point of keeping one.
 
+## v1.16.13 — 2026-12-18
+
+- **Fixed 10-second truncation on `.awb`/`.amr` clips and added automatic MP3 conversion & permanent saving.** Switched `amr-worker.js` to full-file AMR decoding (fixing the 500-frame/10-second chunk cutoff) and wired in `@breezystack/lamejs` MP3 encoding off the main thread. Opening any note with existing `.awb`/`.amr`/`.3gp` clips now automatically converts them to compact, universally playable `.mp3` files and saves them back to the note, and all newly imported non-MP3 audio files are automatically converted to `.mp3` on import.
+- Service worker cache v44.
+
 ## v1.16.12 — 2026-12-17
 
 - **Fixed UI freeze and long-clip (>15 min) failure when playing `.awb` / `.amr` recordings.** Moved AMR-WB/AMR-NB decoding off the main thread into a dedicated Web Worker (`amr-worker.js`) that streams frames in 10-second chunks into a standard 16-bit PCM WAV Blob played by the browser's native `<audio>` element—eliminating UI freezes, removing the 15-minute Web Audio fallback cap, and cutting memory usage in half. Also made initial `.awb` duration probing asynchronous so opening notes with many large call recordings stays responsive.

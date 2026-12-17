@@ -1,12 +1,11 @@
 /* Keepsake — amr.js
- * Client-side AMR-WB (.awb) and AMR-NB (.amr) audio support — including
- * AMR-WB / AMR-NB tracks wrapped inside .3gp / .m4a (ISO-BMFF) containers.
+ * Client-side AMR-WB (.awb) / AMR-NB (.amr) / .3gp support + fast MP3 conversion
+ * in a dedicated Web Worker (amr-worker.js).
  *
- * - Duration probing is 100% pure JS (RFC 4867 / 3GPP TS 26.201 & TS 26.101),
- *   runs in <1 ms, and works completely offline.
- * - Audio decoding runs in a dedicated module Web Worker (amr-worker.js) so
- *   long call recordings (30+ minutes) never freeze the UI, outputting a
- *   16-bit PCM WAV Blob played by the browser's native <audio> element.
+ * - Duration probing for .awb/.amr/.3gp is pure JS (<1 ms, offline).
+ * - Converts .awb/.amr/.3gp (and any non-MP3 imported audio) to standard MP3
+ *   (audio/mpeg) off the main thread so clips play natively in every browser
+ *   and stay permanently saved as MP3.
  */
 (function (root) {
   'use strict';
@@ -14,10 +13,10 @@
   const AMR_WB_MAGIC = [0x23, 0x21, 0x41, 0x4d, 0x52, 0x2d, 0x57, 0x42, 0x0a]; // #!AMR-WB\n
   const AMR_NB_MAGIC = [0x23, 0x21, 0x41, 0x4d, 0x52, 0x0a];                   // #!AMR\n
 
-  // Total frame size in bytes INCLUDING the 1-byte TOC header (20 ms per frame).
-  // 3GPP TS 26.201 (AMR-WB) & 3GPP TS 26.101 (AMR-NB), RFC 4867.
   const WB_FRAME_SIZES = [18, 24, 33, 37, 41, 47, 51, 59, 61, 6, 0, 0, 0, 0, 1, 1];
   const NB_FRAME_SIZES = [13, 14, 16, 18, 20, 21, 27, 32, 6, 6, 6, 6, 0, 0, 0, 1];
+
+  const VALID_MP3_RATES = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000];
 
   let worker = null;
   let nextReqId = 1;
@@ -72,8 +71,6 @@
     }
   }
 
-  // Extracts raw AMR-WB (sawb) or AMR-NB (samr) frames from a .3gp / .m4a ISO-BMFF file
-  // and prepends the standard #!AMR-WB\n or #!AMR\n file header.
   function extractAmrFromIsoBmff(bytes) {
     if (!bytes || bytes.length < 16 || readFourCC(bytes, 4) !== 'ftyp') return null;
 
@@ -201,7 +198,6 @@
     return false;
   }
 
-  // Computes exact duration in seconds from AMR-WB or AMR-NB frame headers (20 ms / frame).
   function probeDuration(input) {
     const norm = normalizeAmr(input);
     if (!norm) return 0;
@@ -235,14 +231,14 @@
       if (msg.ok) {
         entry.resolve(msg);
       } else {
-        const err = new Error(msg.error || 'AMR decode failed');
+        const err = new Error(msg.error || 'Audio conversion failed');
         if (msg.decoderLoadFailed) err.decoderLoadFailed = true;
         entry.reject(err);
       }
     };
     w.onerror = (ev) => {
       worker = null;
-      const err = new Error((ev && ev.message) || 'AMR worker failed');
+      const err = new Error((ev && ev.message) || 'Audio worker failed');
       for (const [, entry] of pending) entry.reject(err);
       pending.clear();
     };
@@ -250,23 +246,106 @@
     return w;
   }
 
-  // Decodes AMR-WB / AMR-NB (or .3gp/.m4a wrapping sawb/samr) in the Web Worker
-  // and returns { blob: Blob('audio/wav'), duration: number }.
-  async function decodeToWavBlob(input, onProgress) {
+  function floatToInt16(f32) {
+    const out = new Int16Array(f32.length);
+    for (let i = 0; i < f32.length; i++) {
+      let s = f32[i];
+      if (s > 1) s = 1;
+      else if (s < -1) s = -1;
+      out[i] = s < 0 ? (s * 0x8000) | 0 : (s * 0x7fff) | 0;
+    }
+    return out;
+  }
+
+  function nearestMp3Rate(rate) {
+    let best = 44100;
+    let diff = Infinity;
+    for (const r of VALID_MP3_RATES) {
+      const d = Math.abs(r - rate);
+      if (d < diff) { diff = d; best = r; }
+    }
+    return best;
+  }
+
+  // Converts raw AMR-WB / AMR-NB (or .3gp/.m4a wrapping sawb/samr) directly to an MP3 Blob in the worker.
+  async function convertAmrToMp3(input, opts) {
     const norm = normalizeAmr(input);
     if (!norm) throw new Error('Not an AMR/AWB audio file');
     const w = ensureWorker();
     const id = nextReqId++;
-    // Copy into a standalone ArrayBuffer so we can transfer it zero-copy to the worker.
     const copy = new Uint8Array(norm.bytes.byteLength);
     copy.set(norm.bytes);
+    const onProgress = opts && opts.onProgress;
+    const kbps = (opts && opts.kbps) || (norm.kind === 'wb' ? 32 : 24);
     const res = await new Promise((resolve, reject) => {
       pending.set(id, { resolve, reject, onProgress });
-      w.postMessage({ id, type: 'decode', kind: norm.kind, bytes: copy.buffer }, [copy.buffer]);
+      w.postMessage({ id, type: 'amr-to-mp3', kind: norm.kind, kbps, bytes: copy.buffer }, [copy.buffer]);
     });
     return {
-      blob: new Blob([res.wav], { type: 'audio/wav' }),
+      blob: new Blob([res.mp3], { type: 'audio/mpeg' }),
       duration: res.duration || probeDuration(norm.bytes),
+    };
+  }
+
+  // Converts any browser-decodable audio file (WAV, M4A, OGG, FLAC, WebM, AAC, etc.) OR AMR/AWB/3GP
+  // into a compact, universally playable MP3 Blob.
+  async function convertAnyToMp3(input, opts) {
+    const bytes = toU8(input);
+    if (!bytes || !bytes.length) throw new Error('Empty audio');
+    if (isAmrBytes(bytes)) return convertAmrToMp3(bytes, opts);
+
+    const AC = root.AudioContext || root.webkitAudioContext;
+    if (!AC) throw new Error('AudioContext unavailable');
+    const ctx = new AC();
+    let audioBuf;
+    try {
+      const copy = bytes.slice().buffer;
+      audioBuf = await ctx.decodeAudioData(copy);
+    } finally {
+      try { await ctx.close(); } catch (e) { /* ignore */ }
+    }
+
+    let sampleRate = audioBuf.sampleRate || 44100;
+    let numChannels = Math.min(2, audioBuf.numberOfChannels || 1);
+    let leftF32 = audioBuf.getChannelData(0);
+    let rightF32 = numChannels === 2 ? audioBuf.getChannelData(1) : null;
+
+    if (!VALID_MP3_RATES.includes(sampleRate)) {
+      const targetRate = nearestMp3Rate(sampleRate);
+      const OAC = root.OfflineAudioContext || root.webkitOfflineAudioContext;
+      if (OAC) {
+        const offline = new OAC(numChannels, Math.ceil(audioBuf.duration * targetRate), targetRate);
+        const src = offline.createBufferSource();
+        src.buffer = audioBuf;
+        src.connect(offline.destination);
+        src.start(0);
+        const resampled = await offline.startRendering();
+        sampleRate = targetRate;
+        leftF32 = resampled.getChannelData(0);
+        rightF32 = numChannels === 2 ? resampled.getChannelData(1) : null;
+      } else {
+        sampleRate = targetRate;
+      }
+    }
+
+    const leftI16 = floatToInt16(leftF32);
+    const rightI16 = rightF32 ? floatToInt16(rightF32) : null;
+    const kbps = (opts && opts.kbps) || (sampleRate <= 16000 ? 32 : (numChannels === 1 ? 64 : 96));
+    const onProgress = opts && opts.onProgress;
+
+    const w = ensureWorker();
+    const id = nextReqId++;
+    const transfer = rightI16 ? [leftI16.buffer, rightI16.buffer] : [leftI16.buffer];
+    const res = await new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject, onProgress });
+      w.postMessage(
+        { id, type: 'pcm-to-mp3', sampleRate, kbps, left: leftI16.buffer, right: rightI16 ? rightI16.buffer : null },
+        transfer
+      );
+    });
+    return {
+      blob: new Blob([res.mp3], { type: 'audio/mpeg' }),
+      duration: res.duration || audioBuf.duration || 0,
     };
   }
 
@@ -288,7 +367,8 @@
     isAmrClip,
     normalizeAmr,
     probeDuration,
-    decodeToWavBlob,
+    convertAmrToMp3,
+    convertAnyToMp3,
     preload,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

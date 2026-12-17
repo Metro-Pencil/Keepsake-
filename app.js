@@ -5655,27 +5655,32 @@ function audioChipHTML(id) {
     `<button type="button" class="audio-more" aria-label="Clip options" aria-haspopup="dialog"></button></span>`;
 }
 
+function mp3NameFor(name) {
+  const base = String(name || '').trim().replace(/\.[a-z0-9]{2,5}$/i, '');
+  return base ? base + '.mp3' : '';
+}
+
+let autoConvertToken = 0;
+
 function hydrateAudioChips(root) {
-  const amrToProbe = [];
-  let hasAmr = false;
+  const amrIds = [];
   root.querySelectorAll('ks-audio').forEach((el) => {
     const id = el.getAttribute('data-id');
     const clip = editorAudio[id];
     if (clip && window.KSAmr && KSAmr.isAmrClip(clip)) {
-      hasAmr = true;
-      if (!(clip.dur > 0)) amrToProbe.push(id);
+      amrIds.push(id);
     }
     el.setAttribute('contenteditable', 'false');
     el.innerHTML = audioChipHTML(id);
   });
-  if (hasAmr && window.KSAmr && navigator.onLine) KSAmr.preload();
-  // Probe missing AMR/AWB durations one clip per tick so opening a note with many large clips never freezes the UI.
-  if (amrToProbe.length && window.KSAmr) {
+  if (amrIds.length && window.KSAmr) {
     const targetNoteId = editingNoteId;
+    const myToken = ++autoConvertToken;
     (async () => {
-      for (const id of amrToProbe) {
+      // First fill in any missing durations quickly (1 clip per tick) so chips show real lengths right away.
+      for (const id of amrIds) {
         await new Promise((r) => setTimeout(r, 0));
-        if (editingNoteId !== targetNoteId) return;
+        if (editingNoteId !== targetNoteId || autoConvertToken !== myToken) return;
         const clip = editorAudio[id];
         if (!clip || clip.dur > 0) continue;
         try {
@@ -5688,6 +5693,39 @@ function hydrateAudioChips(root) {
             }
           }
         } catch (e) { /* leave unknown */ }
+      }
+      // Then automatically convert all existing .awb/.amr/.3gp clips to standard .mp3 and save them.
+      let converted = 0;
+      let failed = 0;
+      for (let i = 0; i < amrIds.length; i++) {
+        if (editingNoteId !== targetNoteId || autoConvertToken !== myToken) break;
+        const id = amrIds[i];
+        const clip = editorAudio[id];
+        if (!clip || !KSAmr.isAmrClip(clip)) continue;
+        const label = `Converting audio ${i + 1} of ${amrIds.length} to MP3`;
+        syncBarSet(`${label} \u00b7 0%`, i / amrIds.length);
+        try {
+          await convertClipInPlaceToMp3(id, (pct) => {
+            if (editingNoteId === targetNoteId && autoConvertToken === myToken) {
+              syncBarSet(`${label} \u00b7 ${pct}%`, (i + pct / 100) / amrIds.length);
+            }
+          });
+          converted++;
+        } catch (e) {
+          failed++;
+          if (e && e.decoderLoadFailed) {
+            syncBarHideSoon(300);
+            toast('Connect once to convert AWB/AMR clips to MP3.');
+            return;
+          }
+        }
+      }
+      if (editingNoteId !== targetNoteId || autoConvertToken !== myToken) return;
+      if (converted > 0) {
+        syncBarSuccess(converted === 1 ? 'Converted 1 clip to MP3 \u2014 saving\u2026' : `Converted ${converted} clips to MP3 \u2014 saving\u2026`);
+        onEditorContentChanged();
+      } else if (failed > 0) {
+        syncBarHideSoon(300);
       }
     })();
   }
@@ -5820,25 +5858,54 @@ function audioUrlSync(id) {
   return url;
 }
 
-async function decodeAmrClipToUrl(id) {
-  if (decodedAmrUrls.has(id)) {
-    const clip = editorAudio[id];
-    return { url: decodedAmrUrls.get(id), duration: (clip && clip.dur) || 0 };
-  }
+async function convertClipInPlaceToMp3(id, onProgress) {
   if (decodedAmrPending.has(id)) return decodedAmrPending.get(id);
+  const clip = editorAudio[id];
+  if (!clip) throw new Error('missing');
+  if (!window.KSAmr || !KSAmr.isAmrClip(clip)) {
+    return { url: audioUrlSync(id), duration: clip.dur || 0 };
+  }
+  const targetNoteId = editingNoteId;
   const p = (async () => {
-    const clip = editorAudio[id];
-    if (!clip) throw new Error('missing');
-    const comma = clip.data.indexOf(',');
-    const bytes = b64ToBytes(clip.data.slice(comma + 1));
-    const { blob, duration } = await KSAmr.decodeToWavBlob(bytes);
+    const cur = editorAudio[id];
+    if (!cur) throw new Error('missing');
+    const comma = cur.data.indexOf(',');
+    const bytes = b64ToBytes(cur.data.slice(comma + 1));
+    const { blob, duration } = await KSAmr.convertAmrToMp3(bytes, { onProgress });
+    const mp3DataUrl = await readFileAsDataURL(blob);
+    const finalDur = duration > 0 ? duration : (cur.dur || 0);
     const url = URL.createObjectURL(blob);
-    decodedAmrUrls.set(id, url);
-    if (duration > 0) voiceLearnDuration('clip:' + id, duration);
-    return { url, duration };
+    // Replace the clip in place with the universally playable MP3 and mark the note dirty so it saves.
+    if (editingNoteId === targetNoteId && editorAudio[id]) {
+      const oldRaw = audioUrls.get(id);
+      if (oldRaw) URL.revokeObjectURL(oldRaw);
+      audioUrls.set(id, url);
+      const oldDec = decodedAmrUrls.get(id);
+      if (oldDec) { URL.revokeObjectURL(oldDec); decodedAmrUrls.delete(id); }
+      editorAudio[id] = {
+        data: mp3DataUrl,
+        dur: finalDur,
+        name: mp3NameFor(cur.name),
+      };
+      document.querySelectorAll(`#editor-body ks-audio[data-id="${id}"]`).forEach((el) => { el.innerHTML = audioChipHTML(id); });
+      if (clipDialogId === id) {
+        document.getElementById('clip-meta').textContent = [
+          fmtDur(finalDur), formatBytes(estimateImageBytes(mp3DataUrl)), 'MP3', editorAudio[id].name,
+        ].filter(Boolean).join(' \u00b7 ');
+      }
+      updateSizeMeter();
+      onEditorContentChanged();
+    } else {
+      decodedAmrUrls.set(id, url);
+    }
+    return { url, duration: finalDur };
   })().finally(() => { decodedAmrPending.delete(id); });
   decodedAmrPending.set(id, p);
   return p;
+}
+
+async function decodeAmrClipToUrl(id) {
+  return convertClipInPlaceToMp3(id);
 }
 
 function voiceSourceForClip(id) {
@@ -5938,10 +6005,11 @@ function voicePlay() {
     if (p && p.catch) p.catch(() => {});
     Voice.playing = true;
     voiceChanged();
-    toast('Preparing audio\u2026');
-    decodeAmrClipToUrl(clipId).then(({ url, duration }) => {
+    toast('Converting clip to MP3\u2026');
+    convertClipInPlaceToMp3(clipId).then(({ url, duration }) => {
       if (Voice.key !== key) return;
       Voice.src.url = url;
+      Voice.src.isAmr = false;
       if (duration > 0) Voice.dur = duration;
       Voice.loadedKey = null;
       if (Voice.playing) voicePlay();
@@ -5951,7 +6019,7 @@ function voicePlay() {
       Voice.playing = false;
       voiceChanged();
       toast(e && e.decoderLoadFailed
-        ? 'Connect once to load the AWB/AMR audio player, then it will work offline.'
+        ? 'Connect once to load the MP3 converter, then it will work offline.'
         : 'This browser can\u2019t play this clip. Open \u22ef and use Download to listen elsewhere.');
     });
     return;
@@ -6577,19 +6645,33 @@ async function attachAudioFiles(files) {
     try {
       let blob = file;
       let name = file.name;
-      if (mode === 'compressed') {
-        const base = `Compressing audio ${n + 1} of ${files.length} \u00b7 ${file.name} (${formatBytes(file.size)})`;
+      let dur = 0;
+      const rawBuf = await file.arrayBuffer();
+      const isAmr = !!(window.KSAmr && KSAmr.isAmrBytes(rawBuf));
+      const alreadyMp3 = !isAmr && (ext === 'mp3' || /^audio\/(mpeg|mp3)$/i.test(file.type || ''));
+      if (window.KSAmr && (!alreadyMp3 || mode === 'compressed')) {
+        const base = `Converting audio ${n + 1} of ${files.length} to MP3 \u00b7 ${file.name}`;
         syncBarSet(`${base} \u00b7 0%`, 0);
         try {
-          const out = await compressAudioFile(file, AUDIO_QUALITY[Config.audioQuality()].bps,
-            (f) => syncBarSet(`${base} \u00b7 ${Math.round(f * 100)}%`, f), () => editingNoteId !== targetNoteId);
+          const targetKbps = mode === 'compressed' ? 32 : undefined;
+          const conv = await KSAmr.convertAnyToMp3(rawBuf, {
+            kbps: targetKbps,
+            onProgress: (pct) => syncBarSet(`${base} \u00b7 ${pct}%`, pct / 100),
+          });
           if (editingNoteId !== targetNoteId) break;
-          if (out && out.size < file.size) {
-            blob = out;
-            name = file.name.replace(/\.[^.]+$/, '') + (/mp4|aac/.test(out.type) ? '.m4a' : '.webm');
-            audioResults.push(`${formatBytes(file.size)} \u2192 ${formatBytes(out.size)}`);
-          } else keptOriginal++;
-        } catch (e) { keptOriginal++; }
+          if (conv && conv.blob && conv.blob.size > 0) {
+            if (!alreadyMp3 || conv.blob.size < file.size) {
+              blob = conv.blob;
+              name = mp3NameFor(file.name) || 'clip.mp3';
+              if (conv.duration > 0) dur = conv.duration;
+              audioResults.push(`${formatBytes(file.size)} \u2192 ${formatBytes(blob.size)}`);
+            } else {
+              keptOriginal++;
+            }
+          }
+        } catch (e) {
+          if (mode === 'compressed') keptOriginal++;
+        }
       }
       let data = await readFileAsDataURL(blob);
       if (!/^data:audio\//.test(data)) {
@@ -6597,12 +6679,11 @@ async function attachAudioFiles(files) {
         data = data.replace(/^data:[^;,]*/, 'data:' + mime.split(';')[0]);
       }
       if (editingNoteId !== targetNoteId) break;
-      let dur = 0;
-      if (window.KSAmr) {
-        try { dur = KSAmr.probeDuration(await file.arrayBuffer()); } catch (e) { dur = 0; }
+      if (!(dur > 0) && isAmr && window.KSAmr) {
+        try { dur = KSAmr.probeDuration(rawBuf); } catch (e) { dur = 0; }
       }
       if (!(dur > 0)) {
-        const url = URL.createObjectURL(file);
+        const url = URL.createObjectURL(blob);
         dur = await probeAudioDuration(url);
         URL.revokeObjectURL(url);
       }
@@ -6612,9 +6693,10 @@ async function attachAudioFiles(files) {
       added++;
     } catch (e) { unreadable++; }
   }
-  if (mode === 'compressed') {
-    if (audioResults.length) syncBarSuccess(audioResults.length === 1 ? `Compressed: ${audioResults[0]}` : `Compressed ${audioResults.length} audio files`);
-    else syncBarHideSoon(300);
+  if (audioResults.length) {
+    syncBarSuccess(audioResults.length === 1 ? `Converted to MP3: ${audioResults[0]}` : `Converted ${audioResults.length} audio files to MP3`);
+  } else if (mode === 'compressed') {
+    syncBarHideSoon(300);
   }
   if (refused) toast(refused === 1 ? `A file wasn\u2019t added \u2014 it would push this note over ${limitWord()}` : `${refused} files weren\u2019t added \u2014 they would push this note over ${limitWord()}`);
   else if (unreadable) toast(unreadable === 1 ? 'Couldn\u2019t read that file as audio' : `Couldn\u2019t read ${unreadable} of those files as audio`);
