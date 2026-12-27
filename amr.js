@@ -186,6 +186,7 @@
     if (!clip || typeof clip.data !== 'string') return false;
     const m = /^data:([^;,]+)/i.exec(clip.data);
     const mime = m ? m[1].toLowerCase() : '';
+    if (mime === 'audio/mpeg' || mime === 'audio/mp3') return false;
     if (mime === 'audio/amr-wb' || mime === 'audio/amr' || mime === 'audio/3gpp' || mime === 'audio/3gpp2') return true;
     if (/\.(awb|amr|3gp|3gpp)$/i.test(clip.name || '')) return true;
     const comma = clip.data.indexOf(',');

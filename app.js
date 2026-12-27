@@ -601,10 +601,15 @@ async function idbGetAllKeys(db, store) { return (await idbRequest(db, store, 'g
 // ("<id>#media") that is rewritten only when the photos/audio themselves change. Typing then rewrites
 // a few kilobytes, not the whole note's media.
 const DRAFT_MEDIA_SUFFIX = '#media';
+const CURRENT_SESSION_ID = (typeof crypto !== 'undefined' && crypto.randomUUID)
+  ? crypto.randomUUID()
+  : (Date.now().toString(36) + '-' + Math.random().toString(36).slice(2));
 const draftMediaSigs = new Map(); // note id -> signature of the media last written
 const draftGen = new Map();       // note id -> monotonic generation to prevent save/clear races
+let activeDraftBannerId = null;   // note id currently displayed in #draft-banner
+let draftCheckSeq = 0;
 
-async function saveLocalDraft(id, title, body, images, imageIds, html, drawing, audio, videos) {
+async function saveLocalDraft(id, title, body, images, imageIds, html, drawing, audio, videos, lazyManifest) {
   if (!id) return;
   const gen = (draftGen.get(id) || 0) + 1;
   draftGen.set(id, gen);
@@ -612,13 +617,32 @@ async function saveLocalDraft(id, title, body, images, imageIds, html, drawing, 
     const db = await openKeepsakeDB();
     if (draftGen.get(id) !== gen) return;
     const sig = mediaKey({ images, audio, videos });
-    const entries = [[DRAFT_STORE, { id, title, body, html, drawing, imageIds, mediaSig: sig, savedAt: Date.now() }]];
+    const rec = { id, title, body, html, drawing, imageIds, mediaSig: sig, savedAt: Date.now(), sessionId: CURRENT_SESSION_ID };
+    if (lazyManifest && Object.keys(lazyManifest).length) rec._lazyManifest = lazyManifest;
+    const entries = [[DRAFT_STORE, rec]];
     if (draftMediaSigs.get(id) !== sig) entries.push([DRAFT_STORE, { id: id + DRAFT_MEDIA_SUFFIX, images, audio, videos }]);
     await idbPutMany(db, entries); // one transaction: the two records never disagree
     if (draftGen.get(id) === gen) draftMediaSigs.set(id, sig);
   } catch (e) {
     // Best-effort only — local caching should never interrupt the editor.
   }
+}
+
+function saveSnapshotAsDraft(noteId, snapshot) {
+  if (!noteId || !snapshot) return;
+  if (snapshot.lock && snapshot.lock.type !== 'none') return; // never store locked plaintext in drafts
+  saveLocalDraft(
+    noteId,
+    snapshot.title || '',
+    snapshot.body || '',
+    snapshot.images || [],
+    snapshot.imageIds || [],
+    snapshot.html || '',
+    snapshot.drawing || null,
+    snapshot.audio || {},
+    snapshot.videos || {},
+    snapshot._lazyManifest || null
+  );
 }
 
 async function loadLocalDraft(id) {
@@ -638,12 +662,22 @@ async function clearLocalDraft(id) {
   if (!id) return;
   draftGen.set(id, (draftGen.get(id) || 0) + 1);
   draftMediaSigs.delete(id);
+  let hidBanner = false;
+  if (activeDraftBannerId === id) {
+    activeDraftBannerId = null;
+    hidBanner = true;
+    const banner = typeof document !== 'undefined' && document.getElementById('draft-banner');
+    if (banner) banner.classList.add('hidden');
+  }
   try {
     const db = await openKeepsakeDB();
     await idbDeleteMany(db, [[DRAFT_STORE, id], [DRAFT_STORE, id + DRAFT_MEDIA_SUFFIX]]);
   } catch (e) {
     // Worst case an orphaned draft lingers and gets offered for recovery
     // again later, which is harmless.
+  }
+  if (hidBanner && typeof checkForRecoverableDrafts === 'function') {
+    checkForRecoverableDrafts().catch(() => {});
   }
 }
 
@@ -680,19 +714,24 @@ function contentMediaBytes(c) {
 
 const localMutationTimes = new Map();
 
-async function cacheNote(meta, content, lockedTitle) {
+async function cacheNote(meta, content, lockedTitle, opts) {
   try {
     localMutationTimes.set(meta.id, Date.now());
     const db = await openKeepsakeDB();
     const found = contentMediaBytes(content);
     if (found > 0 && !(meta.mediaSize > 0)) meta = { ...meta, mediaSize: found };
     const bytes = contentStoredBytes(content);
+    const localSaveAt = opts && Number.isFinite(opts.localSaveAt) ? opts.localSaveAt : null;
     await idbRun(db, [NOTE_CACHE_STORE, NOTE_CONTENT_STORE], 'readwrite', (tx) => {
       const metaStore = tx.objectStore(NOTE_CACHE_STORE);
       const contentStore = tx.objectStore(NOTE_CONTENT_STORE);
       const r = metaStore.get(meta.id);
       r.onsuccess = () => {
         const existing = r.result;
+        const prevLocalSaveAt = existing && Number.isFinite(existing.lastLocalSaveAt) ? existing.lastLocalSaveAt : undefined;
+        const nextLocalSaveAt = localSaveAt != null
+          ? (prevLocalSaveAt != null ? Math.max(prevLocalSaveAt, localSaveAt) : localSaveAt)
+          : prevLocalSaveAt;
         metaStore.put({
           id: meta.id,
           meta,
@@ -702,6 +741,7 @@ async function cacheNote(meta, content, lockedTitle) {
           lockedTitle: lockedTitle === undefined ? (existing ? existing.lockedTitle : undefined) : lockedTitle,
           vault: existing ? existing.vault : undefined,
           vaultUpdatedAt: existing ? existing.vaultUpdatedAt : undefined,
+          lastLocalSaveAt: nextLocalSaveAt,
           cachedAt: Date.now(),
         });
         contentStore.put({ id: meta.id, content });
@@ -734,6 +774,7 @@ async function cacheNoteMetaOnly(meta) {
           lockedTitle: existing ? existing.lockedTitle : undefined,
           vault: existing ? existing.vault : undefined,
           vaultUpdatedAt: existing ? existing.vaultUpdatedAt : undefined,
+          lastLocalSaveAt: existing ? existing.lastLocalSaveAt : undefined,
           cachedAt: Date.now(),
         });
       };
@@ -1110,7 +1151,7 @@ function hide(id) {
     confirmCancelHandler = null;
     try { onCancel(); } catch (e) { /* ignore cancel handler errors */ }
   }
-  if (id === 'overlay-editor') { clearAudioUrls(); clearThumbUrls(); closeVideoPlayer(); stopVideoStatusTimer(); }
+  if (id === 'overlay-editor') { autoConvertToken++; editorActivityHide(0); clearAudioUrls(); clearThumbUrls(); closeVideoPlayer(); stopVideoStatusTimer(); }
   setPasswordsHidden(el); // never leave a password showing behind a closed dialog
   applyViewportFix();
   if (wasInStack && dialogStack.length === 0 && overlayHistoryDepth > 0) syncOverlayHistoryOnClose();
@@ -2358,7 +2399,7 @@ async function applySavedNote(noteId, note, payload, title, queuedAt) {
   // The outbox entry is cleared only if it is still the one this save wrote; an edit that has
   // replaced it since stays queued, and its newer cached copy is left alone.
   if (!(await clearOutboxIfCurrent(noteId, queuedAt))) return;
-  await cacheNote(note, payload.content, lockedTitleFor(payload, title));
+  await cacheNote(note, payload.content, lockedTitleFor(payload, title), { localSaveAt: Date.now() });
   if (payload.lockType === 'time' && payload.password2 && payload.unlockAt && lockNow() >= payload.unlockAt) {
     await cacheVault(noteId, payload.password2, note.updatedAt);
   }
@@ -2412,12 +2453,13 @@ async function persistLocalFirst(noteId, payload, title, info) {
   const queuedAt = await queueOutbox(noteId, 'save', payload, { title, batch: (info && info.batch) || {} });
   if (!queuedAt) return 0; // a queued 'delete' took precedence or outbox write failed
   const meta = synthesizeMeta(noteId, payload);
-  await cacheNote(meta, payload.content, lockedTitleFor(payload, title));
+  await cacheNote(meta, payload.content, lockedTitleFor(payload, title), { localSaveAt: Date.now() });
   if (payload.lockType === 'time' && payload.password2 && payload.unlockAt && lockNow() >= payload.unlockAt) {
     await cacheVault(noteId, payload.password2, meta.updatedAt);
   }
   if (payload.mediaKeep && window.KSMedia) { try { await KSMedia.reconcile(noteId, payload.mediaKeep); } catch (e) { /* best-effort */ } }
-  await clearLocalDraft(noteId);
+  const st = syncStateByNote.get(noteId);
+  if (!st || !st.queued) await clearLocalDraft(noteId);
   return queuedAt;
 }
 
@@ -3775,10 +3817,9 @@ function openEditorWithContent(meta, content, opts) {
   if (!fromDraft) maybeOfferDraftRestore(editingNoteId, content);
 }
 
-async function maybeOfferDraftRestore(noteId, serverContent) {
-  const draft = await loadLocalDraft(noteId);
-  if (!draft) return;
-  const contentKey = (c) => JSON.stringify({
+function draftContentKey(c) {
+  if (!c) return '';
+  return JSON.stringify({
     title: c.title || '',
     html: sanitizeHTML(c.html || textToHTML(c.body)),
     images: (c.images || []).map(mediaSig),
@@ -3786,18 +3827,36 @@ async function maybeOfferDraftRestore(noteId, serverContent) {
     videos: Object.keys(c.videos || {}).sort(),
     drawing: (c.drawing && c.drawing.strokes && c.drawing.strokes.length) ? c.drawing.strokes : null,
   });
-  const draftKey = contentKey(draft);
-  const serverKey = contentKey(serverContent);
+}
+
+async function maybeOfferDraftRestore(noteId, serverContent) {
+  const draft = await loadLocalDraft(noteId);
+  if (!draft) return;
+  if (draft.sessionId && draft.sessionId === CURRENT_SESSION_ID) return;
+  const st = syncStateByNote.get(noteId);
+  if ((st && (st.inFlight || st.queued)) || SyncJobs.has(noteId)) return;
+  const cachedMeta = await getCachedMeta(noteId);
+  if (cachedMeta && Number.isFinite(cachedMeta.lastLocalSaveAt) && Number.isFinite(draft.savedAt) && draft.savedAt <= cachedMeta.lastLocalSaveAt) {
+    clearLocalDraft(noteId);
+    return;
+  }
+  const draftKey = draftContentKey(draft);
+  const serverKey = draftContentKey(serverContent);
   if (draftKey === serverKey) { clearLocalDraft(noteId); return; }
-  if (editingNoteId !== noteId) return; // the user has already moved on
+  if (!editorShowing(noteId)) return; // the user has already closed or switched notes
 
   openConfirm(
     'Restore unsaved draft?',
     'This note has changes from an earlier session that never made it to the server. Restore them?',
     async () => {
-      if (editingNoteId !== noteId) return;
-      runAllowingMediaRemoval(() => setEditorContent(draft));
-      Object.values(editorVideos).forEach((v) => { if (window.KSMedia) KSMedia.hold(v.base); });
+      if (!editorShowing(noteId)) return;
+      const mergedDraft = {
+        ...draft,
+        _lazyManifest: { ...(editorMediaManifest || {}), ...(draft._lazyManifest || {}) },
+        _lazyMediaKey: editorMediaKey || draft._lazyMediaKey || null,
+      };
+      runAllowingMediaRemoval(() => setEditorContent(mergedDraft));
+      Object.values(editorVideos).forEach((v) => { if (window.KSMedia && v && v.base) KSMedia.hold(v.base); });
       onEditorContentChanged();
       toast('Draft restored');
     },
@@ -3882,7 +3941,8 @@ function saveDraftNow(noteId) {
   const html = sanitizeHTML(document.getElementById('editor-body').innerHTML);
   const imageIds = photoIdsInBody();
   saveLocalDraft(noteId, document.getElementById('editor-title').value, htmlToText(html),
-    imageIds.map((id) => editorPhotos[id]), imageIds, html, inkGetData(), snapshotAudio(html), snapshotVideos(html));
+    imageIds.map((id) => editorPhotos[id]), imageIds, html, inkGetData(), snapshotAudio(html), snapshotVideos(html),
+    editorMediaManifest);
 }
 
 async function buildSavePayload(snapshot, noteId, onPrepare) {
@@ -3984,6 +4044,8 @@ function runSync(noteId, snapshot) {
   if (state.inFlight) {
     if (key && key === state.inFlightKey && !snapshot.forceOverwrite) return; // identical to what is already uploading
     state.queued = snapshot; // latest wins — picked up cooperatively right after the current file
+    if (snapshot && snapshot.lock && snapshot.lock.type !== 'none') clearLocalDraft(noteId);
+    else saveSnapshotAsDraft(noteId, snapshot);
     const activeJob = SyncJobs.get(noteId);
     if (activeJob && snapshot && typeof snapshot.title === 'string') {
       activeJob.title = snapshot.title;
@@ -4167,7 +4229,7 @@ function maybeContinueQueued(noteId, state, inheritedJob) {
  * ------------------------------------------------------------------- */
 
 function onEditorContentChanged() {
-  if (!editingNoteId) return;
+  if (!editorShowing(editingNoteId)) return;
   scheduleSizeMeter();
 
   if (!localDraftThrottle) {
@@ -4175,7 +4237,7 @@ function onEditorContentChanged() {
       localDraftThrottle = null;
       // Never write a locked note's text to the device in plain form. Its
       // encrypted copy reaches the outbox/server seconds later anyway.
-      if (editingNoteId && noteHasContent() && !lockIsActive()) saveDraftNow(editingNoteId);
+      if (editorShowing(editingNoteId) && noteHasContent() && !lockIsActive()) saveDraftNow(editingNoteId);
     }, 1000);
   }
 
@@ -4191,7 +4253,7 @@ function onEditorContentChanged() {
 }
 
 function triggerAutosave() {
-  if (!editingNoteId || (!noteHasContent() && !noteExistsOnServer)) return;
+  if (!editorShowing(editingNoteId) || (!noteHasContent() && !noteExistsOnServer)) return;
   if (sizeProblem(noteSizeBreakdown())) return;
   const snapshot = captureSnapshot();
   const key = snapshotKey(snapshot);
@@ -4216,6 +4278,7 @@ function stopAutosaveTimers() {
 
 function closeEditorAndSync(isExplicitSave) {
   const noteId = editingNoteId;
+  if (!noteId || !editorShowing(noteId)) return;
   const problem = sizeProblem(noteSizeBreakdown());
   const overLimit = !!problem;
 
@@ -4255,7 +4318,11 @@ function closeEditorAndSync(isExplicitSave) {
   hide('overlay-editor'); // instant — the real work continues below, in the background
   currentUnlockCreds = null;
 
-  if (key === lastAutosavedJSON) return; // autosave already has this exact version covered
+  if (key === lastAutosavedJSON) {
+    const st = syncStateByNote.get(noteId);
+    if (!st || !st.queued) clearLocalDraft(noteId);
+    return; // autosave already has this exact version covered
+  }
   runSync(noteId, snapshot);
 }
 
@@ -4640,7 +4707,25 @@ async function handleOpenCard(id) {
   if (meta.lockType === 'none') {
     const mySeq = ++openSeq;
     try {
-      const content = await inflateForOpen(meta, await fetchNoteContent(meta));
+      const st = syncStateByNote.get(id);
+      let content;
+      if (st && st.queued && (!st.queued.lock || st.queued.lock.type === 'none')) {
+        const q = st.queued;
+        content = {
+          title: q.title || '',
+          body: q.body || '',
+          html: q.html || '',
+          images: q.images || [],
+          imageIds: q.imageIds,
+          audio: q.audio || {},
+          videos: q.videos || {},
+          drawing: q.drawing || null,
+          _lazyManifest: q._lazyManifest,
+          _lazyMediaKey: q._lazyMediaKey,
+        };
+      } else {
+        content = await inflateForOpen(meta, await fetchNoteContent(meta));
+      }
       if (mySeq !== openSeq) return;
       currentUnlockCreds = null;
       openEditorWithContent(meta, content);
@@ -5813,7 +5898,7 @@ function hydrateAudioChips(root) {
       // First fill in any missing durations quickly (1 clip per tick) so chips show real lengths right away.
       for (const id of amrIds) {
         await new Promise((r) => setTimeout(r, 0));
-        if (editingNoteId !== targetNoteId || autoConvertToken !== myToken) return;
+        if (!editorShowing(targetNoteId) || autoConvertToken !== myToken) return;
         const clip = editorAudio[id];
         if (!clip || clip.dur > 0) continue;
         try {
@@ -5831,7 +5916,7 @@ function hydrateAudioChips(root) {
       let converted = 0;
       let failed = 0;
       for (let i = 0; i < amrIds.length; i++) {
-        if (editingNoteId !== targetNoteId || autoConvertToken !== myToken) break;
+        if (!editorShowing(targetNoteId) || autoConvertToken !== myToken) break;
         const id = amrIds[i];
         const clip = editorAudio[id];
         if (!clip || !KSAmr.isAmrClip(clip)) {
@@ -5845,7 +5930,7 @@ function hydrateAudioChips(root) {
         syncBarSet(`${label} \u00b7 0%`, i / amrIds.length);
         try {
           await convertClipInPlaceToMp3(id, (pct, stage) => {
-            if (editingNoteId === targetNoteId && autoConvertToken === myToken) {
+            if (editorShowing(targetNoteId) && autoConvertToken === myToken) {
               const txt = stage === 'decoding' && pct < 15 ? `${label} \u00b7 decoding\u2026` : `${label} \u00b7 ${pct}%`;
               editorActivitySet(txt, (i + pct / 100) / amrIds.length);
               syncBarSet(txt, (i + pct / 100) / amrIds.length);
@@ -5864,7 +5949,7 @@ function hydrateAudioChips(root) {
           }
         }
       }
-      if (editingNoteId !== targetNoteId || autoConvertToken !== myToken) return;
+      if (!editorShowing(targetNoteId) || autoConvertToken !== myToken) return;
       clipBatchState = null;
       if (converted > 0) {
         const doneMsg = converted === 1 ? 'Converted 1 clip to MP3 \u2014 saving\u2026' : `Converted ${converted} clips to MP3 \u2014 saving\u2026`;
@@ -6040,7 +6125,7 @@ async function convertClipInPlaceToMp3(id, onProgress) {
     const finalDur = duration > 0 ? duration : (cur.dur || 0);
     const url = URL.createObjectURL(blob);
     // Replace the clip in place with the universally playable MP3 and mark the note dirty so it saves.
-    if (editingNoteId === targetNoteId && editorAudio[id]) {
+    if (editorShowing(targetNoteId) && editorAudio[id]) {
       const oldRaw = audioUrls.get(id);
       if (oldRaw) URL.revokeObjectURL(oldRaw);
       audioUrls.set(id, url);
@@ -6061,7 +6146,8 @@ async function convertClipInPlaceToMp3(id, onProgress) {
       updateSizeMeter();
       onEditorContentChanged();
     } else {
-      decodedAmrUrls.set(id, url);
+      URL.revokeObjectURL(url);
+      return { url: null, duration: finalDur };
     }
     return { url, duration: finalDur };
   })().finally(() => { decodedAmrPending.delete(id); });
@@ -6511,7 +6597,7 @@ async function compressSavedPhoto() {
     const out = await fileToCompressedDataURL(blob, q.maxDim, q.quality);
     const after = estimateImageBytes(out);
     syncBarSet(`${label} \u00b7 100%`, 1);
-    if (editingNoteId !== targetNoteId) { syncBarHideSoon(300); return; }
+    if (!editorShowing(targetNoteId)) { syncBarHideSoon(300); return; }
     if (after >= before * 0.95) {
       syncBarHideSoon(300);
       toast('Compressing wouldn\u2019t make this photo meaningfully smaller \u2014 left as it is');
@@ -6521,7 +6607,7 @@ async function compressSavedPhoto() {
     openConfirm('Replace with the compressed copy?',
       `${formatBytes(before)} \u2192 ${formatBytes(after)} (${q.label}: ${q.hint}) The original is removed from this note, and the app can\u2019t get it back afterwards. Its file is cleared out of your bucket the next time this note is saved after an hour.`,
       () => {
-        if (editingNoteId !== targetNoteId || editorPhotos[photoId] !== src) return;
+        if (!editorShowing(targetNoteId) || editorPhotos[photoId] !== src) return;
         editorPhotos[photoId] = out;
         document.querySelectorAll(`#editor-body ks-photo[data-id="${photoId}"]`).forEach((el) => hydratePhotos(el.parentNode));
         updateSizeMeter();
@@ -6552,8 +6638,8 @@ async function compressSavedClip(id) {
     const blob = await (await fetch(clip.data)).blob();
     const out = await compressAudioFile(blob, bps,
       (f) => syncBarSet(`${label} \u00b7 ${Math.round(f * 100)}%`, f),
-      () => editingNoteId !== targetNoteId || !editorAudio[id]);
-    if (!out || editingNoteId !== targetNoteId) { syncBarHideSoon(300); return; }
+      () => !editorShowing(targetNoteId) || !editorAudio[id]);
+    if (!out || !editorShowing(targetNoteId)) { syncBarHideSoon(300); return; }
     if (out.size >= before * 0.95) {
       syncBarHideSoon(300);
       toast('Compressing wouldn\u2019t make this clip meaningfully smaller \u2014 left as it is');
@@ -6566,7 +6652,7 @@ async function compressSavedClip(id) {
       `${formatBytes(before)} \u2192 ${formatBytes(after)} (${q.label}, ${q.bps / 1000} kbps). The original is removed from this note, and the app can\u2019t get it back afterwards. Its file is cleared out of your bucket the next time this note is saved after an hour.`,
       () => {
         const cur = editorAudio[id];
-        if (editingNoteId !== targetNoteId || !cur || cur.data !== clip.data) return;
+        if (!editorShowing(targetNoteId) || !cur || cur.data !== clip.data) return;
         cur.data = data;
         if (cur.name) cur.name = cur.name.replace(/\.[^.]+$/, '') + (/mp4|aac/.test(out.type) ? '.m4a' : '.webm');
         voiceStopIf('clip:' + id);
@@ -6804,11 +6890,12 @@ async function compressAudioFile(file, bps, onProgress, shouldStop) {
 async function attachAudioFiles(files) {
   const targetNoteId = editingNoteId;
   const mode = await askMediaQuality('audio', files);
-  if (!mode || editingNoteId !== targetNoteId) return 0;
+  if (!mode || !editorShowing(targetNoteId)) return 0;
   let added = 0;
   let refused = 0;
   let unreadable = 0;
   let keptOriginal = 0;
+  let showedSyncBar = false;
   const audioResults = [];
   for (let n = 0; n < files.length; n++) {
     const file = files[n];
@@ -6826,6 +6913,7 @@ async function attachAudioFiles(files) {
         const base = `Converting audio ${n + 1} of ${files.length} to MP3 \u00b7 ${file.name}`;
         editorActivitySet(`${base} \u00b7 0%`, 0);
         syncBarSet(`${base} \u00b7 0%`, 0);
+        showedSyncBar = true;
         try {
           const targetKbps = mode === 'compressed' ? 32 : undefined;
           const conv = await KSAmr.convertAnyToMp3(rawBuf, {
@@ -6836,7 +6924,7 @@ async function attachAudioFiles(files) {
               syncBarSet(txt, pct / 100);
             },
           });
-          if (editingNoteId !== targetNoteId) break;
+          if (!editorShowing(targetNoteId)) break;
           if (conv && conv.blob && conv.blob.size > 0) {
             if (!alreadyMp3 || conv.blob.size < file.size) {
               blob = conv.blob;
@@ -6856,7 +6944,7 @@ async function attachAudioFiles(files) {
         const mime = (blob.type && /^video\//i.test(blob.type)) ? blob.type.replace(/^video\//i, 'audio/') : (blob.type && /^audio\//i.test(blob.type) ? blob.type : (EXT_MIME[ext] || 'audio/mpeg'));
         data = data.replace(/^data:[^;,]*/, 'data:' + mime.split(';')[0]);
       }
-      if (editingNoteId !== targetNoteId) break;
+      if (!editorShowing(targetNoteId)) break;
       if (!(dur > 0) && isAmr && window.KSAmr) {
         try { dur = KSAmr.probeDuration(rawBuf); } catch (e) { dur = 0; }
       }
@@ -6865,7 +6953,7 @@ async function attachAudioFiles(files) {
         dur = await probeAudioDuration(url);
         URL.revokeObjectURL(url);
       }
-      if (editingNoteId !== targetNoteId) break;
+      if (!editorShowing(targetNoteId)) break;
       if (!canFitMedia(data.length + 4).ok) { refused++; continue; }
       addAudioClip({ data, dur, name });
       added++;
@@ -6877,7 +6965,7 @@ async function attachAudioFiles(files) {
     syncBarSuccess(doneMsg);
   } else {
     editorActivityHide(300);
-    if (mode === 'compressed') syncBarHideSoon(300);
+    if (showedSyncBar || mode === 'compressed') syncBarHideSoon(300);
   }
   if (refused) toast(refused === 1 ? `A file wasn\u2019t added \u2014 it would push this note over ${limitWord()}` : `${refused} files weren\u2019t added \u2014 they would push this note over ${limitWord()}`);
   else if (unreadable) toast(unreadable === 1 ? 'Couldn\u2019t read that file as audio' : `Couldn\u2019t read ${unreadable} of those files as audio`);
@@ -7759,26 +7847,80 @@ function setupInk() {
  * ------------------------------------------------------------------- */
 
 async function checkForRecoverableDrafts() {
+  const mySeq = ++draftCheckSeq;
+  const banner = document.getElementById('draft-banner');
   const ids = await listLocalDraftIds();
-  if (!ids.length) return;
+  if (mySeq !== draftCheckSeq) return;
+  if (!ids.length) {
+    activeDraftBannerId = null;
+    if (banner) banner.classList.add('hidden');
+    return;
+  }
   let id = null;
   let draft = null;
   for (const cand of ids) {
     const d = await loadLocalDraft(cand);
-    if (d) { id = cand; draft = d; break; }
-    await clearLocalDraft(cand);
+    if (mySeq !== draftCheckSeq) return;
+    if (!d) { await clearLocalDraft(cand); continue; }
+    // Never surface a draft written during this running session, or for a note
+    // that is currently open, deleted, or actively saving/queued.
+    if (d.sessionId && d.sessionId === CURRENT_SESSION_ID) continue;
+    if (deletedNotes.has(cand)) { await clearLocalDraft(cand); continue; }
+    const st = syncStateByNote.get(cand);
+    if (editorShowing(cand) || (st && (st.inFlight || st.queued)) || SyncJobs.has(cand)) continue;
+    // Drop stale drafts that are older than (or identical to) a completed local save.
+    const cachedMeta = await getCachedMeta(cand);
+    if (mySeq !== draftCheckSeq) return;
+    if (cachedMeta && Number.isFinite(cachedMeta.lastLocalSaveAt) && Number.isFinite(d.savedAt) && d.savedAt <= cachedMeta.lastLocalSaveAt) {
+      await clearLocalDraft(cand);
+      continue;
+    }
+    if (cachedMeta && cachedMeta.hasContent) {
+      const cachedContent = await getCachedContent(cand);
+      if (mySeq !== draftCheckSeq) return;
+      if (cachedContent && !cachedContent.encrypted && draftContentKey(d) === draftContentKey(cachedContent)) {
+        await clearLocalDraft(cand);
+        continue;
+      }
+    }
+    id = cand;
+    draft = d;
+    break;
   }
-  if (!draft) return;
+  if (mySeq !== draftCheckSeq) return;
+  if (!draft) {
+    activeDraftBannerId = null;
+    if (banner) banner.classList.add('hidden');
+    return;
+  }
 
-  const banner = document.getElementById('draft-banner');
+  activeDraftBannerId = id;
   const label = draft.title ? `"${draft.title}"` : 'a note';
   document.getElementById('draft-banner-text').textContent =
     `You have unsaved changes to ${label} from an earlier session.`;
   banner.classList.remove('hidden');
 
-  document.getElementById('draft-banner-resume').onclick = () => {
+  document.getElementById('draft-banner-resume').onclick = async () => {
     openSeq++;
+    activeDraftBannerId = null;
     banner.classList.add('hidden');
+    const st = syncStateByNote.get(id);
+    if (deletedNotes.has(id) || (st && (st.inFlight || st.queued)) || SyncJobs.has(id)) {
+      toast('That note is already being saved.');
+      return;
+    }
+    const freshDraft = await loadLocalDraft(id);
+    if (!freshDraft) {
+      checkForRecoverableDrafts().catch(() => {});
+      return;
+    }
+    const cachedMeta = await getCachedMeta(id);
+    if (cachedMeta && Number.isFinite(cachedMeta.lastLocalSaveAt) && Number.isFinite(freshDraft.savedAt) && freshDraft.savedAt <= cachedMeta.lastLocalSaveAt) {
+      await clearLocalDraft(id);
+      toast('Your newer saved version is already up to date.');
+      checkForRecoverableDrafts().catch(() => {});
+      return;
+    }
     const meta = notesCache.find((m) => m.id === id) || null;
     if (meta && meta.lockType !== 'none') {
       // A locked note's password isn't known here, so opening the draft directly
@@ -7788,7 +7930,17 @@ async function checkForRecoverableDrafts() {
       openUnlockFlow(meta);
       return;
     }
-    openEditorWithContent(meta, { title: draft.title, body: draft.body, html: draft.html, images: draft.images || [], imageIds: draft.imageIds, drawing: draft.drawing, audio: draft.audio, videos: draft.videos }, { fromDraft: true });
+    openEditorWithContent(meta, {
+      title: freshDraft.title,
+      body: freshDraft.body,
+      html: freshDraft.html,
+      images: freshDraft.images || [],
+      imageIds: freshDraft.imageIds,
+      drawing: freshDraft.drawing,
+      audio: freshDraft.audio,
+      videos: freshDraft.videos,
+      _lazyManifest: freshDraft._lazyManifest,
+    }, { fromDraft: true });
     Object.values(editorVideos).forEach((v) => { if (window.KSMedia && v && v.base) KSMedia.hold(v.base); });
     // If the note this draft belonged to no longer exists server-side,
     // openEditorWithContent treats it as a new note under a new id — so
@@ -7799,6 +7951,7 @@ async function checkForRecoverableDrafts() {
     if (!meta) clearLocalDraft(id);
   };
   document.getElementById('draft-banner-dismiss').onclick = async () => {
+    activeDraftBannerId = null;
     banner.classList.add('hidden');
     await clearLocalDraft(id);
     checkForRecoverableDrafts();
@@ -7920,6 +8073,11 @@ function init() {
     if (editorOpen()) {
       if (noteHasContent() && !lockIsActive()) saveDraftNow(editingNoteId);
       triggerAutosave();
+    }
+    for (const [id, st] of syncStateByNote.entries()) {
+      if (st && st.queued && (!st.queued.lock || st.queued.lock.type === 'none')) {
+        saveSnapshotAsDraft(id, st.queued);
+      }
     }
     if (navigator.onLine && outboxCount > flushBlockedIds.size && !(window.KSDevices && KSDevices.locked())) {
       flushOutbox();

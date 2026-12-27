@@ -6,6 +6,14 @@ All notable changes to this project are recorded here, following
 small — gets a version bump. If the version number hasn't moved,
 nothing changed; that's the whole point of keeping one.
 
+## v1.16.15 — 2026-12-27
+
+- **Fixed false "unsaved changes from an earlier session" banner & permanent paragraph loss on Resume.** Tagged local drafts with a per-session ID (`CURRENT_SESSION_ID`) and tracked per-note `lastLocalSaveAt` timestamps in the local cache so `checkForRecoverableDrafts()` and `maybeOfferDraftRestore()` never surface drafts from the current session, notes currently open or saving/queued, or stale drafts older than (or identical to) a completed save. Auto-hides `#draft-banner` the instant its draft is cleared, re-reads fresh draft state on Resume instead of trusting a stale closure, clears lingering drafts on unchanged Save/close, and backs up queued mid-upload edits (`state.queued`) so an abrupt close never reverts to an older draft.
+- **Fixed reopening a note mid-upload dropping the latest edit.** `handleOpenCard()` now opens unlocked notes from `state.queued` when a newer edit is waiting behind an in-flight upload instead of reading the older IndexedDB cache.
+- **Fixed draft recovery losing lazy-loaded photos.** `saveDraftNow()` now preserves `_lazyManifest` in drafts and `maybeOfferDraftRestore()` preserves existing `editorMediaManifest`/`editorMediaKey`.
+- **Fixed closed-editor ghost timers, background AMR conversion callbacks, and stuck audio import progress bar.** Guarded `onEditorContentChanged()`, `triggerAutosave()`, `closeEditorAndSync()`, `maybeOfferDraftRestore()`, `hydrateAudioChips()`, `convertClipInPlaceToMp3()`, `compressSavedPhoto()`, `compressSavedClip()`, and `attachAudioFiles()` with `editorShowing(...)` instead of checking `editingNoteId` alone; cancelled pending AMR auto-conversion and hid `#editor-activity` on editor close; revoked unused ObjectURLs when conversion completes after leaving a note; fixed stuck top sync bar on failed uncompressed audio import; prevented `KSAmr.isAmrClip()` from re-flagging already-converted MP3s; and skipped an unnecessary `DELETE vault/{id}.txt` request on brand-new normal note saves in `b2.js`.
+- Service worker cache v46.
+
 ## v1.16.14 — 2026-12-18
 
 - **Visible live MP3 conversion progress bars inside the note editor and clip options (`···`) dialog.** Wired the in-editor `#editor-activity` bar right below the top bar so batch and single-clip MP3 conversions show live percentage progress while you're inside a note (instead of only on the main screen behind the editor), added a dedicated MP3 conversion status and progress bar inside the `···` audio clip dialog (showing Decoding, Converting %, Queued position, or Converted ✓), and added subtle fill progress directly on the actively converting audio chip.

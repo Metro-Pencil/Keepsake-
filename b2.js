@@ -886,7 +886,7 @@
       } else if (meta.vaultKey && prevVaultKey && prevVaultKey !== meta.vaultKey) {
         await deleteObject(prevVaultKey).catch(() => {});
       }
-    } else if (meta.lockType !== 'time') {
+    } else if (existing && meta.lockType !== 'time') {
       await deleteObject(vaultKey(id)).catch(() => {});
     }
 
