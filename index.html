@@ -3225,6 +3225,117 @@ ks-file.ks-file-card.is-folder:hover {
 }
 .fb-toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 12px; }
 .fb-grid { overflow-y: auto; flex: 1; max-height: 55vh; }
+
+/* Inline upload & processing placeholders (<ks-upload-ph>) */
+@keyframes ksSpin {
+  to { transform: rotate(360deg); }
+}
+@keyframes ksShimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+ks-upload-ph.ks-up-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 13px;
+  margin: 8px 0;
+  border-radius: 12px;
+  background: linear-gradient(90deg, rgba(33,66,58,0.05) 0%, rgba(33,66,58,0.10) 50%, rgba(33,66,58,0.05) 100%);
+  background-size: 200% 100%;
+  animation: ksShimmer 1.8s ease-in-out infinite;
+  border: 1px dashed rgba(33, 66, 58, 0.28);
+  user-select: none;
+  max-width: 100%;
+}
+ks-upload-ph.ks-up-card.is-error {
+  animation: none;
+  background: rgba(194, 65, 45, 0.08);
+  border-style: solid;
+  border-color: rgba(194, 65, 45, 0.35);
+}
+.ks-up-spin {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 2.5px solid rgba(33, 66, 58, 0.18);
+  border-top-color: #21423A;
+  animation: ksSpin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+.ks-up-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.ks-up-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #1F2621;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ks-up-status {
+  font-size: 12px;
+  color: #556159;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+ks-upload-ph.is-error .ks-up-status { color: #b53624; }
+.ks-up-track {
+  height: 4px;
+  border-radius: 99px;
+  background: rgba(33, 66, 58, 0.12);
+  overflow: hidden;
+  margin-top: 2px;
+}
+.ks-up-fill {
+  height: 100%;
+  width: 8%;
+  border-radius: 99px;
+  background: #21423A;
+  transition: width 0.18s ease;
+}
+.ks-up-dismiss {
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: #6B6E66;
+  font-size: 17px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.ks-up-dismiss:hover { background: rgba(194,65,45,0.14); color: #b53624; }
+
+/* Inline photo upload placeholder tile */
+ks-upload-ph.ks-up-photo {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 112px;
+  height: 112px;
+  margin: 4px;
+  padding: 8px;
+  border-radius: 12px;
+  background: linear-gradient(90deg, rgba(33,66,58,0.06) 0%, rgba(33,66,58,0.13) 50%, rgba(33,66,58,0.06) 100%);
+  background-size: 200% 100%;
+  animation: ksShimmer 1.6s ease-in-out infinite;
+  border: 1px dashed rgba(33, 66, 58, 0.28);
+  vertical-align: top;
+  text-align: center;
+  user-select: none;
+}
+ks-upload-ph.ks-up-photo .ks-up-status {
+  font-size: 11px;
+  max-width: 96px;
+}
+.photo-tile:not(:has(img[src])) {
+  background: linear-gradient(90deg, rgba(33,66,58,0.06) 0%, rgba(33,66,58,0.12) 50%, rgba(33,66,58,0.06) 100%);
+  background-size: 200% 100%;
+  animation: ksShimmer 1.6s ease-in-out infinite;
+}
 </style>
 </head>
 <body>
@@ -3234,7 +3345,7 @@ ks-file.ks-file-card.is-folder:hover {
   <div class="top-inner">
     <div class="brand">
       <h1 class="brand-mark">Keepsake</h1>
-      <span class="version-badge" id="version-badge">v1.18.1</span>
+      <span class="version-badge" id="version-badge">v1.19.0</span>
       <span class="sync-status hidden" id="sync-status" role="status" aria-live="polite"></span>
       <button class="storage-pill" id="storage-pill" type="button" data-zone="heavy" hidden>
         <span class="storage-pill-icon" id="storage-pill-icon" aria-hidden="true"></span>

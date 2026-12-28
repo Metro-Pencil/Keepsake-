@@ -44,6 +44,7 @@
   let browserNoteId = null;
   let onDeleteFromNoteCb = null;
   let onInsertIntoNoteCb = null;
+  let onCreatePlaceholderCb = null;
   let getCurrentNoteIdCb = null;
 
   const doc = () => root.document;
@@ -550,6 +551,33 @@
     const insertedRecs = [];
     const totalFiles = files.length;
     const createdRootFolders = new Map();
+    const isInNote = !targetFolderId && typeof onCreatePlaceholderCb === 'function';
+
+    // Immediately create inline placeholders in the note body (under today's top date section)
+    const filePlaceholders = new Map();
+    let folderPh = null;
+    if (isInNote) {
+      if (preserveFolders) {
+        const firstRel = files.find((f) => f.webkitRelativePath)?.webkitRelativePath || '';
+        const folderName = firstRel.split('/').filter(Boolean)[0] || 'Folder';
+        folderPh = onCreatePlaceholderCb({
+          kind: 'folder',
+          name: folderName,
+          status: `Uploading 0 / ${totalFiles} files…`,
+          pct: 0,
+        });
+      } else {
+        for (const f of files) {
+          const ph = onCreatePlaceholderCb({
+            kind: 'file',
+            name: f.name,
+            status: `Waiting… (${fmtBytes(f.size)})`,
+            pct: 0,
+          });
+          filePlaceholders.set(f, ph);
+        }
+      }
+    }
 
     try {
       let doneFiles = 0;
@@ -568,28 +596,39 @@
             }
           }
         }
+        const ph = filePlaceholders.get(f);
+        if (ph) ph.update(`Uploading 0% · ${fmtBytes(f.size)}`, 0.02);
+        if (folderPh) folderPh.update(`Uploading ${doneFiles + 1} / ${totalFiles} · ${f.name}`, doneFiles / totalFiles);
         setProgressUI(`Uploading ${doneFiles + 1}/${totalFiles}: ${f.name}`, doneFiles / totalFiles, true);
+
         const rec = await uploadOneFile(f, parentId, noteId, (frac) => {
+          const pctInt = Math.round(frac * 100);
+          if (ph) ph.update(`Uploading ${pctInt}% · ${fmtBytes(Math.round(f.size * frac))} / ${fmtBytes(f.size)}`, frac);
+          if (folderPh) folderPh.update(`Uploading ${doneFiles + 1} / ${totalFiles} (${Math.round(((doneFiles + frac) / totalFiles) * 100)}%) · ${f.name}`, (doneFiles + frac) / totalFiles);
           setProgressUI(`Uploading ${doneFiles + 1}/${totalFiles}: ${f.name}`, (doneFiles + frac) / totalFiles, true);
         });
+
         if (!preserveFolders && !targetFolderId) {
           insertedRecs.push(rec);
+          if (typeof onInsertIntoNoteCb === 'function') {
+            onInsertIntoNoteCb(rec, null, ph ? ph.el : null);
+          }
         }
         doneFiles++;
       }
 
       if (preserveFolders && !targetFolderId) {
+        let usedPh = false;
         for (const rootFolder of createdRootFolders.values()) {
-          if (rootFolder) insertedRecs.push(rootFolder);
+          if (!rootFolder) continue;
+          insertedRecs.push(rootFolder);
+          const stats = folderStats(rootFolder.id);
+          if (typeof onInsertIntoNoteCb === 'function') {
+            onInsertIntoNoteCb(rootFolder, stats, (!usedPh && folderPh) ? folderPh.el : null);
+            usedPh = true;
+          }
         }
-      }
-
-      // Insert inline <ks-file> cards into the note body (under today's date section)
-      if (insertedRecs.length && typeof onInsertIntoNoteCb === 'function') {
-        for (const rec of insertedRecs) {
-          const stats = rec.type === 'folder' ? folderStats(rec.id) : null;
-          onInsertIntoNoteCb(rec, stats);
-        }
+        if (!usedPh && folderPh) folderPh.remove();
       }
 
       say(preserveFolders && createdRootFolders.size
@@ -601,7 +640,12 @@
       }
       return insertedRecs;
     } catch (e) {
-      say('Upload failed: ' + (e && e.message ? e.message : 'Unknown error'));
+      const msg = e && e.message ? e.message : 'Upload failed';
+      if (folderPh) folderPh.fail(msg);
+      for (const ph of filePlaceholders.values()) {
+        if (ph && ph.el && ph.el.isConnected) ph.fail(msg);
+      }
+      say('Upload failed: ' + msg);
       return insertedRecs;
     } finally {
       busyUpload = false;
@@ -1153,6 +1197,7 @@
   function init(opts) {
     const o = opts || {};
     onInsertIntoNoteCb = o.onInsertIntoNote || null;
+    onCreatePlaceholderCb = o.onCreatePlaceholder || null;
     onDeleteFromNoteCb = o.onDeleteFromNote || null;
     getCurrentNoteIdCb = o.getCurrentNoteId || null;
     wire();

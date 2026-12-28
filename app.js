@@ -2824,16 +2824,26 @@ function labelPhotoTiles() {
 // and so form one grid.
 function beginPhotoBatch() {
   const body = document.getElementById('editor-body');
-  let anchor = null;
+  const { todayHeader, nextSection, lastNode } = ksGetTodaySectionTail(body);
+  let anchor = lastNode || todayHeader;
+  // Only honor savedBodyRange if it is ALREADY inside today's top section (never accidentally drop new uploads into an older day!)
   if (savedBodyRange && body.contains(savedBodyRange.endContainer)) {
     let n = savedBodyRange.endContainer;
     while (n && n.parentNode !== body) n = n.parentNode;
-    if (n && n.parentNode === body) anchor = n;
+    if (n && n.parentNode === body) {
+      let inToday = false;
+      let walk = todayHeader ? todayHeader.nextSibling : body.firstChild;
+      while (walk && walk !== nextSection) {
+        if (walk === n) { inToday = true; break; }
+        walk = walk.nextSibling;
+      }
+      if (inToday) anchor = n;
+    }
   }
   return { anchor, wrap: null };
 }
 
-function addPhotoToBatch(batch, dataUrl) {
+function addPhotoToBatch(batch, dataUrl, replaceEl) {
   const body = document.getElementById('editor-body');
   const id = newPhotoId();
   editorPhotos[id] = dataUrl;
@@ -2841,13 +2851,16 @@ function addPhotoToBatch(batch, dataUrl) {
     const wrap = document.createElement('div');
     if (batch.anchor && batch.anchor.parentNode === body) body.insertBefore(wrap, batch.anchor.nextSibling);
     else body.appendChild(wrap);
-    // Somewhere to keep typing underneath the photos.
-    if (!wrap.nextSibling) { const line = document.createElement('div'); line.appendChild(document.createElement('br')); body.appendChild(line); }
+    if (!wrap.nextSibling || (wrap.nextSibling.nodeType === 1 && wrap.nextSibling.tagName === 'KS-DATE')) {
+      const line = document.createElement('div'); line.appendChild(document.createElement('br'));
+      body.insertBefore(line, wrap.nextSibling);
+    }
     batch.wrap = wrap;
   }
   const el = document.createElement('ks-photo');
   el.setAttribute('data-id', id);
-  batch.wrap.appendChild(el);
+  if (replaceEl && replaceEl.parentNode === batch.wrap) batch.wrap.replaceChild(el, replaceEl);
+  else batch.wrap.appendChild(el);
   hydratePhotos(el.parentNode);
   const range = document.createRange();
   range.setStartAfter(batch.wrap);
@@ -3468,6 +3481,7 @@ async function addOneVideo(item, mode, index, count, noteId, batch) {
   const info = item.info;
   const preset = KSVideo.PRESETS[Config.videoQuality()];
   const heading = count > 1 ? `Adding video ${index + 1} of ${count}` : 'Adding video';
+  const videoPh = ksCreateUploadPlaceholder({ kind: 'video', name: file.name, status: 'Preparing video…', pct: 0.05 });
   vprepOpen(heading, file.name, info.poster);
   let source = file;
   let usedMode = 'original';
@@ -3511,7 +3525,11 @@ async function addOneVideo(item, mode, index, count, noteId, batch) {
       poster: info.poster, mode: usedMode,
     }, {
       noteId, enc: nk,
-      onProgress: (done, total) => vprepSet('Splitting into parts\u2026', base + (done / total) * (1 - base), `Part ${done} of ${total} \u00b7 each is checked and saved on this device before it uploads`),
+      onProgress: (done, total) => {
+        const frac = base + (done / total) * (1 - base);
+        videoPh.update(`Saving part ${done} of ${total} (${Math.round(frac * 100)}%)…`, frac);
+        vprepSet('Splitting into parts\u2026', frac, `Part ${done} of ${total} \u00b7 each is checked and saved on this device before it uploads`);
+      },
       shouldStop: () => VPrep.cancelled || !editorShowing(noteId),
     });
     if (!editorShowing(noteId)) { await KSVideo.discard(noteId, entry); return { cancelled: true }; }
@@ -3525,10 +3543,12 @@ async function addOneVideo(item, mode, index, count, noteId, batch) {
     document.getElementById('vprep-detail').hidden = true;
     document.getElementById('btn-vprep-cancel').hidden = true;
     await new Promise((r) => setTimeout(r, usedMode === 'compressed' ? 1500 : 700));
+    videoPh.remove();
     addVideoToBatch(batch, KSVideo.newVideoId(), entry);
     return { added: true, keptOriginal, compressionFailed, result };
   } catch (e) {
-    if (e && e.cancelled) return { cancelled: true };
+    if (e && e.cancelled) { videoPh.remove(); return { cancelled: true }; }
+    videoPh.fail(e && e.userMessage ? e.message : 'Video failed');
     return { error: e && e.userMessage ? e.message : `Couldn\u2019t add ${file.name}`, keptOriginal };
   }
 }
@@ -3801,6 +3821,32 @@ function ksHydrateDateHeaders(bodyEl) {
   });
 }
 
+function ksEnsureTodayHeaderOnTop(bodyEl) {
+  if (!bodyEl) return null;
+  const todayKey = ksLocalDateKey(Date.now());
+  let todayHeader = Array.from(bodyEl.querySelectorAll('ks-date')).find((el) => el.getAttribute('data-date') === todayKey);
+  if (!todayHeader) {
+    todayHeader = ksCreateDateHeaderEl(todayKey);
+    const blank = document.createElement('div');
+    blank.innerHTML = '<br>';
+    bodyEl.insertBefore(blank, bodyEl.firstChild);
+    bodyEl.insertBefore(todayHeader, blank);
+  }
+  return todayHeader;
+}
+
+function ksGetTodaySectionTail(bodyEl) {
+  const todayHeader = ksEnsureTodayHeaderOnTop(bodyEl);
+  if (!todayHeader) return { todayHeader: null, nextSection: null, lastNode: null };
+  let cur = todayHeader.nextSibling;
+  let lastNode = todayHeader;
+  while (cur && !(cur.nodeType === 1 && cur.tagName === 'KS-DATE')) {
+    lastNode = cur;
+    cur = cur.nextSibling;
+  }
+  return { todayHeader, nextSection: cur, lastNode };
+}
+
 function ksEnsureDateSectionsOnOpen(bodyEl, createdAt, isExisting) {
   if (!bodyEl) return;
   const todayKey = ksLocalDateKey(Date.now());
@@ -3814,32 +3860,35 @@ function ksEnsureDateSectionsOnOpen(bodyEl, createdAt, isExisting) {
     bodyEl.insertBefore(ksCreateDateHeaderEl(firstKey), bodyEl.firstChild);
   }
 
-  // If today's date section doesn't exist yet, append it at the bottom (never move/alter older sections!)
-  const hasToday = Array.from(bodyEl.querySelectorAll('ks-date')).some((el) => el.getAttribute('data-date') === todayKey);
-  if (!hasToday) {
-    bodyEl.appendChild(ksCreateDateHeaderEl(todayKey));
-    const blank = document.createElement('div');
-    blank.innerHTML = '<br>';
-    bodyEl.appendChild(blank);
+  // Newer days ALWAYS appear at the VERY TOP of the note body (above older date sections).
+  const todayHeader = ksEnsureTodayHeaderOnTop(bodyEl);
+  if (todayHeader) {
+    let firstLine = todayHeader.nextSibling;
+    if (!firstLine || (firstLine.nodeType === 1 && firstLine.tagName === 'KS-DATE')) {
+      firstLine = document.createElement('div');
+      firstLine.innerHTML = '<br>';
+      bodyEl.insertBefore(firstLine, todayHeader.nextSibling);
+    }
+    // Point savedBodyRange at today's top section so new text/media automatically starts there
+    const range = document.createRange();
+    range.setStart(firstLine, 0);
+    range.collapse(true);
+    savedBodyRange = range;
   }
   ksHydrateDateHeaders(bodyEl);
+  const scroller = document.querySelector('.editor-scroll');
+  if (scroller) scroller.scrollTop = 0;
 }
 
-function ksInsertUnderTodaySection(node) {
+function ksInsertUnderTodaySection(node, replaceEl) {
   const bodyEl = document.getElementById('editor-body');
   if (!bodyEl || !node) return;
-  const todayKey = ksLocalDateKey(Date.now());
-  let todayHeader = Array.from(bodyEl.querySelectorAll('ks-date')).find((el) => el.getAttribute('data-date') === todayKey);
-  if (!todayHeader) {
-    todayHeader = ksCreateDateHeaderEl(todayKey);
-    bodyEl.appendChild(todayHeader);
+  if (replaceEl && replaceEl.parentNode) {
+    replaceEl.parentNode.replaceChild(node, replaceEl);
+    return;
   }
-  // Insert after todayHeader and any content already in today's section (before any later section header)
-  let anchor = todayHeader.nextSibling;
-  while (anchor && !(anchor.nodeType === 1 && anchor.tagName === 'KS-DATE')) {
-    anchor = anchor.nextSibling;
-  }
-  if (anchor) bodyEl.insertBefore(node, anchor);
+  const { nextSection } = ksGetTodaySectionTail(bodyEl);
+  if (nextSection) bodyEl.insertBefore(node, nextSection);
   else bodyEl.appendChild(node);
   const after = document.createElement('div');
   after.innerHTML = '<br>';
@@ -3847,15 +3896,77 @@ function ksInsertUnderTodaySection(node) {
   else bodyEl.appendChild(after);
 }
 
-function ksStripEmptyTrailingDateSection(html) {
+function ksCreateUploadPlaceholder(opts) {
+  const o = opts || {};
+  const isPhoto = o.kind === 'photo';
+  const el = document.createElement('ks-upload-ph');
+  el.setAttribute('contenteditable', 'false');
+  el.className = isPhoto ? 'ks-up-photo' : 'ks-up-card';
+  if (isPhoto) {
+    el.innerHTML =
+      '<span class="ks-up-spin" aria-hidden="true"></span>' +
+      '<span class="ks-up-status">' + escapeHTML(o.status || 'Uploading…') + '</span>';
+  } else {
+    el.innerHTML =
+      '<span class="ks-up-spin" aria-hidden="true"></span>' +
+      '<span class="ks-up-body">' +
+        '<span class="ks-up-name">' + escapeHTML(o.name || 'Uploading…') + '</span>' +
+        '<span class="ks-up-status">' + escapeHTML(o.status || 'Starting…') + '</span>' +
+        '<span class="ks-up-track"><span class="ks-up-fill" style="width:' + Math.max(4, Math.round((o.pct || 0) * 100)) + '%"></span></span>' +
+      '</span>';
+  }
+  if (o.parentWrap) {
+    o.parentWrap.appendChild(el);
+  } else {
+    ksInsertUnderTodaySection(el);
+  }
+  return {
+    el,
+    update(status, pct) {
+      if (!el.isConnected) return;
+      const st = el.querySelector('.ks-up-status');
+      if (st && status != null) st.textContent = status;
+      const fill = el.querySelector('.ks-up-fill');
+      if (fill && typeof pct === 'number' && !Number.isNaN(pct)) {
+        fill.style.width = Math.max(4, Math.min(100, Math.round(pct * 100))) + '%';
+      }
+    },
+    fail(msg) {
+      if (!el.isConnected) return;
+      el.classList.add('is-error');
+      const sp = el.querySelector('.ks-up-spin');
+      if (sp) sp.remove();
+      const st = el.querySelector('.ks-up-status');
+      if (st) st.textContent = msg || 'Upload failed';
+      const tr = el.querySelector('.ks-up-track');
+      if (tr) tr.remove();
+      if (!el.querySelector('.ks-up-dismiss')) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'ks-up-dismiss';
+        btn.textContent = '×';
+        btn.title = 'Dismiss';
+        btn.onclick = (e) => { e.preventDefault(); e.stopPropagation(); el.remove(); };
+        el.appendChild(btn);
+      }
+    },
+    remove() {
+      if (el.isConnected) el.remove();
+    },
+  };
+}
+
+function ksStripEmptyTopDateSection(html) {
   const doc = new DOMParser().parseFromString('<!doctype html><body>' + String(html || ''), 'text/html');
+  doc.body.querySelectorAll('ks-upload-ph').forEach((n) => n.remove());
   const headers = Array.from(doc.body.querySelectorAll('ks-date'));
   if (headers.length > 1) {
-    const last = headers[headers.length - 1];
+    const first = headers[0];
+    const second = headers[1];
     let hasStuff = false;
-    let cur = last.nextSibling;
+    let cur = first.nextSibling;
     const toRemove = [];
-    while (cur) {
+    while (cur && cur !== second) {
       toRemove.push(cur);
       if (cur.nodeType === 3 && cur.nodeValue.trim().length > 0) hasStuff = true;
       if (cur.nodeType === 1) {
@@ -3867,7 +3978,7 @@ function ksStripEmptyTrailingDateSection(html) {
     }
     if (!hasStuff) {
       toRemove.forEach((n) => n.remove());
-      last.remove();
+      first.remove();
     }
   }
   return doc.body.innerHTML;
@@ -4071,7 +4182,7 @@ function resolveLockForSnapshot() {
 }
 
 function captureSnapshot() {
-  const html = sanitizeHTML(ksStripEmptyTrailingDateSection(document.getElementById('editor-body').innerHTML));
+  const html = sanitizeHTML(ksStripEmptyTopDateSection(document.getElementById('editor-body').innerHTML));
   const imageIds = photoIdsInBody();
   return {
     title: document.getElementById('editor-title').value.trim(),
@@ -4112,7 +4223,7 @@ function snapshotVideos(html) {
 
 // Same, for the local-draft safety net.
 function saveDraftNow(noteId) {
-  const html = sanitizeHTML(ksStripEmptyTrailingDateSection(document.getElementById('editor-body').innerHTML));
+  const html = sanitizeHTML(ksStripEmptyTopDateSection(document.getElementById('editor-body').innerHTML));
   const imageIds = photoIdsInBody();
   saveLocalDraft(noteId, document.getElementById('editor-title').value, htmlToText(html),
     imageIds.map((id) => editorPhotos[id]), imageIds, html, inkGetData(), snapshotAudio(html), snapshotVideos(html),
@@ -5052,7 +5163,7 @@ function openSettings() {
   document.getElementById('settings-b2-appkey').value = c.appKey();
   setB2Status('', '');
   fillClockLine();
-  document.getElementById('settings-version').textContent = window.KEEPSAKE_VERSION || '1.18.1';
+  document.getElementById('settings-version').textContent = window.KEEPSAKE_VERSION || '1.19.0';
   fillQualitySettings();
   show('overlay-settings');
   renderStorageSection();
@@ -5325,29 +5436,44 @@ function wireStaticEvents() {
     let refused = 0;
     const results = [];
     try {
-      const batch = beginPhotoBatch(); // they go in the text, between lines, as one grid
+      const batch = beginPhotoBatch(); // anchored in today's top section
+      // Create inline photo placeholders immediately so every photo shows live progress right inside the note
+      const bodyElForPh = document.getElementById('editor-body');
+      if (!batch.wrap || !batch.wrap.isConnected) {
+        const wrap = document.createElement('div');
+        if (batch.anchor && batch.anchor.parentNode === bodyElForPh) bodyElForPh.insertBefore(wrap, batch.anchor.nextSibling);
+        else bodyElForPh.appendChild(wrap);
+        batch.wrap = wrap;
+      }
+      const photoPlaceholders = files.map((f, idx) => ksCreateUploadPlaceholder({
+        kind: 'photo',
+        name: f.name,
+        status: idx === 0 ? (mode === 'original' ? 'Adding…' : 'Compressing…') : 'Waiting…',
+        parentWrap: batch.wrap,
+      }));
 
       // Collect exact content hashes of photos already in this note so re-picking the same photo is skipped.
       const existingHashes = await existingNotePhotoHashes(targetNoteId);
 
       for (let i = 0; i < files.length; i++) {
         const verb = mode === 'original' ? 'Adding' : 'Compressing';
+        const ph = photoPlaceholders[i];
+        if (ph) ph.update(`${verb}…`);
         const what = `${verb} photo ${i + 1} of ${files.length} \u00b7 ${files[i].name} (${formatBytes(files[i].size)})`;
         syncBarSet(`${what} \u00b7 ${Math.round(i / files.length * 100)}%`, i / files.length);
         try {
           const dataUrl = await fileToStoredDataURL(files[i], mode);
-          // Compression is slow; if you've since opened a different note, these
-          // must not be attached to it.
-          if (!editorShowing(targetNoteId)) { dropped++; continue; }
+          if (!editorShowing(targetNoteId)) { if (ph) ph.remove(); dropped++; continue; }
           const hash = await dataUrlSha256(dataUrl);
-          if (hash && existingHashes.has(hash)) { skippedDupes++; continue; }
-          if (!canFitMedia(dataUrl.length + 4).ok) { refused++; continue; }
+          if (hash && existingHashes.has(hash)) { if (ph) ph.remove(); skippedDupes++; continue; }
+          if (!canFitMedia(dataUrl.length + 4).ok) { if (ph) ph.remove(); refused++; continue; }
           if (hash) existingHashes.add(hash);
           results.push(`${formatBytes(files[i].size)} \u2192 ${formatBytes(estimateImageBytes(dataUrl))}`);
-          addPhotoToBatch(batch, dataUrl); // shown as soon as it's ready, not all at once at the end
+          addPhotoToBatch(batch, dataUrl, ph ? ph.el : null);
           updateSizeMeter();
           onEditorContentChanged();
         } catch (err) {
+          if (ph) ph.fail('Failed');
           failed++;
         }
         syncBarSet(`${what} \u00b7 ${Math.round((i + 1) / files.length * 100)}%`, (i + 1) / files.length);
@@ -5498,6 +5624,7 @@ function sanitizeHTML(html) {
         if (PHOTO_ID_RE.test(photoId)) out += '<ks-photo data-id="' + photoId + '"></ks-photo>';
         return;
       }
+      if (tag === 'KS-UPLOAD-PH') return; // transient inline upload placeholder — never saved
       if (tag === 'KS-DATE') { // immutable date section divider inside a note
         const dk = child.getAttribute('data-date') || '';
         if (/^\d{4}-\d{2}-\d{2}$/.test(dk)) out += '<ks-date data-date="' + dk + '"></ks-date>';
@@ -5546,6 +5673,7 @@ function htmlToText(html) {
       if (child.nodeType === 3) { cur += child.nodeValue; return; }
       if (child.nodeType !== 1) return;
       const tag = child.tagName.toUpperCase();
+      if (tag === 'KS-UPLOAD-PH') return;
       if (tag === 'KS-PHOTO') return; // photos have no text form
       if (tag === 'KS-DATE') {
         flush();
@@ -6167,24 +6295,23 @@ function hydrateAudioChips(root) {
   }
 }
 
-function insertAudioChip(id) {
+function insertAudioChip(id, replaceEl) {
   const body = document.getElementById('editor-body');
   const chip = document.createElement('ks-audio');
   chip.setAttribute('data-id', id);
   chip.setAttribute('contenteditable', 'false');
   chip.innerHTML = audioChipHTML(id);
-  const space = document.createTextNode('\u00a0'); // somewhere for the caret to land after the clip
-  let range = null;
-  if (savedBodyRange && body.contains(savedBodyRange.startContainer) && body.contains(savedBodyRange.endContainer)) {
-    range = savedBodyRange.cloneRange();
-    range.collapse(false);
+  const space = document.createTextNode('\u00a0');
+  if (replaceEl && replaceEl.parentNode) {
+    replaceEl.parentNode.replaceChild(chip, replaceEl);
+    chip.parentNode.insertBefore(space, chip.nextSibling);
   } else {
-    range = document.createRange();
-    range.selectNodeContents(body);
-    range.collapse(false);
+    // Always insert under today's top section by default
+    const wrap = document.createElement('div');
+    wrap.appendChild(chip);
+    wrap.appendChild(space);
+    ksInsertUnderTodaySection(wrap);
   }
-  range.insertNode(space);
-  space.parentNode.insertBefore(chip, space);
   const sel = window.getSelection();
   const after = document.createRange();
   after.setStartAfter(space);
@@ -6196,10 +6323,10 @@ function insertAudioChip(id) {
   body.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
-function addAudioClip(clip) {
+function addAudioClip(clip, replaceEl) {
   const id = newAudioId();
   editorAudio[id] = { data: clip.data, dur: Math.max(0, Number(clip.dur) || 0), name: clip.name || '' };
-  insertAudioChip(id);
+  insertAudioChip(id, replaceEl);
   updateSizeMeter();
   warnIfHeavy();
   return id;
@@ -7105,6 +7232,7 @@ async function attachAudioFiles(files) {
     const ext = ((/\.([a-z0-9]+)$/i.exec(file.name) || [])[1] || '').toLowerCase();
     if (!/^audio\//.test(file.type) && !EXT_MIME[ext]) { unreadable++; continue; }
     if (mode !== 'compressed' && !canFitMedia(Math.ceil(file.size * 4 / 3) + 40).ok) { refused++; continue; }
+    const audioPh = ksCreateUploadPlaceholder({ kind: 'audio', name: file.name, status: 'Processing audio…', pct: 0.08 });
     try {
       let blob = file;
       let name = file.name;
@@ -7125,6 +7253,7 @@ async function attachAudioFiles(files) {
               const txt = stage === 'decoding' && pct < 15 ? `${base} \u00b7 decoding\u2026` : `${base} \u00b7 ${pct}%`;
               editorActivitySet(txt, pct / 100);
               syncBarSet(txt, pct / 100);
+              audioPh.update(stage === 'decoding' && pct < 15 ? 'Decoding audio…' : `Converting to MP3 · ${pct}%`, pct / 100);
             },
           });
           if (!editorShowing(targetNoteId)) break;
@@ -7157,10 +7286,10 @@ async function attachAudioFiles(files) {
         URL.revokeObjectURL(url);
       }
       if (!editorShowing(targetNoteId)) break;
-      if (!canFitMedia(data.length + 4).ok) { refused++; continue; }
-      addAudioClip({ data, dur, name });
+      if (!canFitMedia(data.length + 4).ok) { audioPh.remove(); refused++; continue; }
+      addAudioClip({ data, dur, name }, audioPh.el);
       added++;
-    } catch (e) { unreadable++; }
+    } catch (e) { audioPh.fail('Could not read audio'); unreadable++; }
   }
   if (audioResults.length) {
     const doneMsg = audioResults.length === 1 ? `Converted to MP3: ${audioResults[0]}` : `Converted ${audioResults.length} audio files to MP3`;
@@ -8251,7 +8380,7 @@ function init() {
   setupRichText();
   setupMedia();
   setupInk();
-  document.getElementById('version-badge').textContent = 'v' + (window.KEEPSAKE_VERSION || '1.18.1');
+  document.getElementById('version-badge').textContent = 'v' + (window.KEEPSAKE_VERSION || '1.19.0');
 
   // Connectivity: react the moment the browser notices, and keep retrying
   // on a timer since navigator.onLine can't see a connection that's up but
@@ -8351,7 +8480,8 @@ function init() {
   if (window.KSFiles && typeof KSFiles.init === 'function') {
     KSFiles.init({
       getCurrentNoteId: () => editingNoteId,
-      onInsertIntoNote: (rec, stats) => {
+      onCreatePlaceholder: (info) => ksCreateUploadPlaceholder(info),
+      onInsertIntoNote: (rec, stats, replaceEl) => {
         const card = document.createElement('ks-file');
         card.setAttribute('data-id', rec.id);
         card.setAttribute('data-type', rec.type || 'file');
@@ -8359,7 +8489,7 @@ function init() {
         card.setAttribute('data-size', String(rec.size || (stats && stats.bytes) || 0));
         card.setAttribute('data-count', String((stats && stats.totalItems) || 0));
         card.setAttribute('data-mime', rec.mime || '');
-        ksInsertUnderTodaySection(card);
+        ksInsertUnderTodaySection(card, replaceEl);
         KSFiles.hydrateInNote(document.getElementById('editor-body'), editingNoteId);
         scheduleAutosave();
         updateSizeMeter();
