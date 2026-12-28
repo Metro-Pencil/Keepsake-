@@ -48,7 +48,7 @@
 
   const doc = () => root.document;
   const el = (id) => doc().getElementById(id);
-  const b2Ready = () => !!(root.KSB2 && root.KSB2.isConfigured && root.KSB2.isConfigured());
+  const b2Ready = () => !!(root.KSB2 && root.KSB2.config && typeof root.KSB2.config.configured === 'function' && root.KSB2.config.configured());
   const isNative = () => !!(root.KSNative && root.KSNative.isNative);
   const say = (msg) => {
     try { if (typeof root.toast === 'function') root.toast(msg); } catch (e) {}
@@ -303,13 +303,13 @@
       const remoteIds = new Set();
       const fetched = [];
       for (const obj of listed || []) {
-        const m = /^files\/meta\/([a-f0-9]+)\.json$/.exec(obj.Key || '');
+        const m = /^files\/meta\/([a-f0-9]+)\.json$/.exec(obj.key || '');
         if (!m) continue;
         remoteIds.add(m[1]);
-        const got = await B.getText(obj.Key).catch(() => null);
-        if (!got || !got.text) continue;
+        const gotText = await B.getText(obj.key).catch(() => null);
+        if (!gotText) continue;
         try {
-          const rec = JSON.parse(got.text);
+          const rec = JSON.parse(gotText);
           if (rec && rec.id) fetched.push(rec);
         } catch (e) {}
       }
@@ -414,12 +414,12 @@
         if (r.type === 'file') {
           if (Array.isArray(r.parts)) {
             for (const p of r.parts) {
-              await B.del(p.key).catch(() => {});
+              await B.deleteObject(p.key).catch(() => {});
             }
           }
-          if (r.thumbKey) await B.del(r.thumbKey).catch(() => {});
+          if (r.thumbKey) await B.deleteObject(r.thumbKey).catch(() => {});
         }
-        await B.del(metaKey(r.id)).catch(() => {});
+        await B.deleteObject(metaKey(r.id)).catch(() => {});
       }
     }
     const ids = tree.map((r) => r.id);
@@ -617,9 +617,9 @@
     if (cached) return cached;
     if (!b2Ready() || !root.navigator.onLine) return null;
     try {
-      const got = await root.KSB2.getBytes(rec.thumbKey);
-      if (!got || !got.bytes) return null;
-      const blob = new Blob([got.bytes], { type: 'image/jpeg' });
+      const bytes = await root.KSB2.getBytes(rec.thumbKey);
+      if (!bytes || !bytes.byteLength) return null;
+      const blob = new Blob([bytes], { type: 'image/jpeg' });
       await blobCachePut('thumb:' + rec.id, blob, 'thumb');
       return blob;
     } catch (e) {
@@ -640,10 +640,10 @@
     let gotBytes = 0;
     const total = Math.max(1, rec.size || 1);
     for (const p of parts) {
-      const got = await B.getBytes(p.key);
-      if (!got || !got.bytes) throw new Error('Missing chunk for ' + rec.name);
-      blobs.push(new Blob([got.bytes]));
-      gotBytes += got.bytes.byteLength;
+      const bytes = await B.getBytes(p.key);
+      if (!bytes || !bytes.byteLength) throw new Error('Missing chunk for ' + rec.name);
+      blobs.push(new Blob([bytes]));
+      gotBytes += bytes.byteLength;
       if (onProgress) onProgress(gotBytes / total);
     }
     const full = new Blob(blobs, { type: guessMime(rec.name, rec.mime) });
