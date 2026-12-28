@@ -1,0 +1,14 @@
+{
+	"appId": "com.keepsake.notes",
+	"appName": "Keepsake",
+	"webDir": "www",
+	"server": {
+		"androidScheme": "https",
+		"hostname": "localhost",
+		"cleartext": false
+	},
+	"android": {
+		"allowMixedContent": true,
+		"backgroundColor": "#EDEAE2"
+	}
+}

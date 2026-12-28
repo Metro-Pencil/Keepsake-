@@ -1,0 +1,13 @@
+{
+  "name": "keepsake-android",
+  "version": "1.17.0",
+  "description": "Keepsake native Android APK with unlimited native filesystem storage",
+  "private": true,
+  "dependencies": {
+    "@capacitor/android": "^6.2.0",
+    "@capacitor/core": "^6.2.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^6.2.0"
+  }
+}

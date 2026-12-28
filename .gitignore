@@ -1,0 +1,16 @@
+# NEVER commit signing keys or passwords!
+signing/
+*.jks
+*.keystore
+keystore.properties
+
+# Dependencies & build outputs
+node_modules/
+android/app/build/
+android/build/
+android/.gradle/
+android/local.properties
+.gradle/
+*.apk
+*.aab
+.DS_Store

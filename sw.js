@@ -1,96 +1,140 @@
-// Bump this string on any deploy that changes index.html, app.js, or any
-// other shell file. It's the only way the browser notices sw.js itself
-// changed and re-fetches the shell — otherwise installed PWAs can get
-// stuck on an old cached version forever. See the "Force refresh" button
-// in Settings for a manual way out of that if a deploy forgets to.
-const CACHE_PREFIX = 'keepsake-shell-';
-const CACHE_NAME = CACHE_PREFIX + 'v47';
-const DECODER_CACHE = 'keepsake-audio-codecs-v1';
-const CRITICAL_FILES = [
-  './',
-  './index.html',
-  './version.js',
-  './app.js',
-  './b2.js',
-  './media.js',
-  './video.js',
-  './player.js',
-  './devices.js',
-  './offline.js',
-  './amr.js',
-  './amr-worker.js',
-  './files.js',
+const CACHE_NAME = 'pwa-keepsake-15d40c2';
+const ASSETS = [
+  "./",
+  "./.github/workflows/build-apk.yml",
+  "./.gitignore",
+  "./GITHUB_SETUP.md",
+  "./UPGRADING.md",
+  "./android/.gitignore",
+  "./android/app/.gitignore",
+  "./android/app/build.gradle",
+  "./android/app/capacitor.build.gradle",
+  "./android/app/proguard-rules.pro",
+  "./android/app/src/androidTest/java/com/getcapacitor/myapp/ExampleInstrumentedTest.java",
+  "./android/app/src/main/AndroidManifest.xml",
+  "./android/app/src/main/assets/capacitor.config.json",
+  "./android/app/src/main/assets/capacitor.plugins.json",
+  "./android/app/src/main/assets/public/CHANGELOG.md",
+  "./android/app/src/main/assets/public/README.md",
+  "./android/app/src/main/assets/public/amr-worker.js",
+  "./android/app/src/main/assets/public/amr.js",
+  "./android/app/src/main/assets/public/app.js",
+  "./android/app/src/main/assets/public/b2.js",
+  "./android/app/src/main/assets/public/cordova.js",
+  "./android/app/src/main/assets/public/cordova_plugins.js",
+  "./android/app/src/main/assets/public/cors.json",
+  "./android/app/src/main/assets/public/devices.js",
+  "./android/app/src/main/assets/public/files.js",
+  "./android/app/src/main/assets/public/font-inter-400.woff2",
+  "./android/app/src/main/assets/public/font-inter-500.woff2",
+  "./android/app/src/main/assets/public/font-inter-600.woff2",
+  "./android/app/src/main/assets/public/font-inter-700.woff2",
+  "./android/app/src/main/assets/public/font-serif-400.woff2",
+  "./android/app/src/main/assets/public/font-serif-700.woff2",
+  "./android/app/src/main/assets/public/icon-512-maskable.png",
+  "./android/app/src/main/assets/public/index.html",
+  "./android/app/src/main/assets/public/manifest.json",
+  "./android/app/src/main/assets/public/media.js",
+  "./android/app/src/main/assets/public/native-bridge.js",
+  "./android/app/src/main/assets/public/offline.js",
+  "./android/app/src/main/assets/public/player.js",
+  "./android/app/src/main/assets/public/sw.js",
+  "./android/app/src/main/assets/public/version.js",
+  "./android/app/src/main/assets/public/video.js",
+  "./android/app/src/main/java/com/keepsake/notes/KeepsakeBridgeServer.java",
+  "./android/app/src/main/java/com/keepsake/notes/MainActivity.java",
+  "./android/app/src/main/res/drawable-land-hdpi/splash.png",
+  "./android/app/src/main/res/drawable-land-mdpi/splash.png",
+  "./android/app/src/main/res/drawable-land-xhdpi/splash.png",
+  "./android/app/src/main/res/drawable-land-xxhdpi/splash.png",
+  "./android/app/src/main/res/drawable-land-xxxhdpi/splash.png",
+  "./android/app/src/main/res/drawable-port-hdpi/splash.png",
+  "./android/app/src/main/res/drawable-port-mdpi/splash.png",
+  "./android/app/src/main/res/drawable-port-xhdpi/splash.png",
+  "./android/app/src/main/res/drawable-port-xxhdpi/splash.png",
+  "./android/app/src/main/res/drawable-port-xxxhdpi/splash.png",
+  "./android/app/src/main/res/drawable-v24/ic_launcher_foreground.xml",
+  "./android/app/src/main/res/drawable/ic_launcher_background.xml",
+  "./android/app/src/main/res/drawable/splash.png",
+  "./android/app/src/main/res/layout/activity_main.xml",
+  "./android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml",
+  "./android/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml",
+  "./android/app/src/main/res/mipmap-hdpi/ic_launcher.png",
+  "./android/app/src/main/res/mipmap-hdpi/ic_launcher_foreground.png",
+  "./android/app/src/main/res/mipmap-hdpi/ic_launcher_round.png",
+  "./android/app/src/main/res/mipmap-mdpi/ic_launcher.png",
+  "./android/app/src/main/res/mipmap-mdpi/ic_launcher_foreground.png",
+  "./android/app/src/main/res/mipmap-mdpi/ic_launcher_round.png",
+  "./android/app/src/main/res/mipmap-xhdpi/ic_launcher.png",
+  "./android/app/src/main/res/mipmap-xhdpi/ic_launcher_foreground.png",
+  "./android/app/src/main/res/mipmap-xhdpi/ic_launcher_round.png",
+  "./android/app/src/main/res/mipmap-xxhdpi/ic_launcher.png",
+  "./android/app/src/main/res/mipmap-xxhdpi/ic_launcher_foreground.png",
+  "./android/app/src/main/res/mipmap-xxhdpi/ic_launcher_round.png",
+  "./android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png",
+  "./android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_foreground.png",
+  "./android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png",
+  "./android/app/src/main/res/values/ic_launcher_background.xml",
+  "./android/app/src/main/res/values/strings.xml",
+  "./android/app/src/main/res/values/styles.xml",
+  "./android/app/src/main/res/xml/config.xml",
+  "./android/app/src/main/res/xml/file_paths.xml",
+  "./android/app/src/main/res/xml/network_security_config.xml",
+  "./android/app/src/test/java/com/getcapacitor/myapp/ExampleUnitTest.java",
+  "./android/build.gradle",
+  "./android/capacitor-cordova-android-plugins/build.gradle",
+  "./android/capacitor-cordova-android-plugins/cordova.variables.gradle",
+  "./android/capacitor-cordova-android-plugins/src/main/AndroidManifest.xml",
+  "./android/capacitor-cordova-android-plugins/src/main/java/.gitkeep",
+  "./android/capacitor-cordova-android-plugins/src/main/res/.gitkeep",
+  "./android/capacitor.settings.gradle",
+  "./android/gradle.properties",
+  "./android/gradle/wrapper/gradle-wrapper.jar",
+  "./android/gradle/wrapper/gradle-wrapper.properties",
+  "./android/gradlew",
+  "./android/gradlew.bat",
+  "./android/settings.gradle",
+  "./android/variables.gradle",
+  "./build-update.sh",
+  "./capacitor.config.json",
+  "./package-lock.json",
+  "./package.json",
+  "./www/CHANGELOG.md",
+  "./www/README.md",
+  "./www/amr-worker.js",
+  "./www/amr.js",
+  "./www/app.js",
+  "./www/b2.js",
+  "./www/cors.json",
+  "./www/devices.js",
+  "./www/files.js",
+  "./www/font-inter-400.woff2",
+  "./www/font-inter-500.woff2",
+  "./www/font-inter-600.woff2",
+  "./www/font-inter-700.woff2",
+  "./www/font-serif-400.woff2",
+  "./www/font-serif-700.woff2",
+  "./www/icon-512-maskable.png",
+  "./www/index.html",
+  "./www/manifest.json",
+  "./www/media.js",
+  "./www/native-bridge.js",
+  "./www/offline.js",
+  "./www/player.js",
+  "./www/sw.js",
+  "./www/version.js",
+  "./www/video.js",
+  "./pwa-icon-192.png",
+  "./pwa-icon-512.png",
+  "./manifest.webmanifest"
 ];
-const OPTIONAL_FILES = [
-  './manifest.json',
-  './icon-192.png',
-  './icon-512.png',
-  './icon-512-maskable.png',
-  './font-inter-400.woff2',
-  './font-inter-500.woff2',
-  './font-inter-600.woff2',
-  './font-inter-700.woff2',
-  './font-serif-400.woff2',
-  './font-serif-700.woff2',
-];
-
-self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME).then(async (cache) => {
-      await Promise.all(CRITICAL_FILES.map(async (url) => {
-        const response = await fetch(url, { cache: 'reload' });
-        if (!response.ok) throw new Error('Failed to cache critical shell file: ' + url);
-        await cache.put(url, response);
-      }));
-      await Promise.all(OPTIONAL_FILES.map((url) =>
-        fetch(url, { cache: 'reload' })
-          .then((response) => { if (response.ok) return cache.put(url, response); })
-          .catch(() => {})
-      ));
-      await self.skipWaiting();
-    })
-  );
-});
-
-self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches.keys()
-      // Only delete Keepsake's own old caches so sibling apps on the same GitHub Pages origin stay intact.
-      .then((keys) => Promise.all(keys.filter((k) => k.startsWith(CACHE_PREFIX) && k !== CACHE_NAME).map((k) => caches.delete(k))))
-      .then(() => self.clients.claim())
-  );
-});
-
-self.addEventListener('fetch', (event) => {
-  if (event.request.method !== 'GET') return;
-  const url = new URL(event.request.url);
-  // Cache the on-demand AMR-WB/AMR-NB WASM decoder module so .awb/.amr clips play offline too.
-  if ((url.origin === 'https://cdn.jsdelivr.net' || url.origin === 'https://esm.sh') && (url.pathname.includes('amr-decode') || url.pathname.includes('lamejs'))) {
-    event.respondWith(
-      caches.open(DECODER_CACHE).then((cache) =>
-        cache.match(event.request).then((cached) => {
-          if (cached) return cached;
-          return fetch(event.request).then((res) => {
-            if (res && res.ok) cache.put(event.request, res.clone());
-            return res;
-          });
-        })
-      )
-    );
+self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE_NAME).then((c) => c.addAll(ASSETS)).then(() => self.skipWaiting())); });
+self.addEventListener('activate', (e) => { e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k.startsWith('pwa-keepsake-') && k !== CACHE_NAME).map((k) => caches.delete(k)))).then(() => self.clients.claim())); });
+self.addEventListener('fetch', (e) => {
+  if (e.request.method !== 'GET') return;
+  if (e.request.mode === 'navigate') {
+    e.respondWith(fetch(e.request).then((r) => { if (r && r.ok) { const c = r.clone(); caches.open(CACHE_NAME).then((ca) => ca.put(e.request, c)); } return r; }).catch(() => caches.match(e.request).then((m) => m || caches.match('./www/index.html'))));
     return;
   }
-  if (url.origin !== self.location.origin) return;
-  // Always let version-check probes hit the network directly.
-  if (url.searchParams.has('_vcheck')) return;
-  event.respondWith(
-    caches.match(event.request, { cacheName: CACHE_NAME }).then((cached) => {
-      if (cached) return cached;
-      if (event.request.mode === 'navigate') {
-        return caches.match(event.request, { cacheName: CACHE_NAME, ignoreSearch: true })
-          .then((navMatch) => navMatch || caches.match('./index.html', { cacheName: CACHE_NAME }))
-          .then((shell) => shell || fetch(event.request));
-      }
-      return fetch(event.request);
-    })
-  );
+  e.respondWith(caches.match(e.request).then((m) => m || fetch(e.request).then((r) => { if (r && r.ok) { const c = r.clone(); caches.open(CACHE_NAME).then((ca) => ca.put(e.request, c)); } return r; })));
 });
