@@ -19,15 +19,19 @@
   const REF_PREFIX = 'ks-media:';
   // Photos and clips are one 32-hex file. A video is many parts, <32 hex>.<5 digits> (see video.js).
   const BASE_RE = /^[a-f0-9]{32}$/;
-  const NAME_RE = /^[a-f0-9]{32}(?:\.\d{5})?$/;
-  const MAX_ITEM_BYTES = 90 * 1024 * 1024; // per file: a photo or clip is held in memory while a note is open
-  const CACHE_CAP_BYTES = 300 * 1024 * 1024; // synced copies kept on this device; oldest-used go first
+  const NAME_RE = /^[a-f0-9]{32}(?:\.\d{5}|\.th)?$/;
+  const MAX_ITEM_BYTES = 90 * 1024 * 1024; // per file: a photo or clip
+  const PHOTO_CACHE_CAP_BYTES = 120 * 1024 * 1024; // synced HD photos kept on this device; oldest-used evicted first
+  const THUMB_CACHE_CAP_BYTES = 60 * 1024 * 1024;  // tiny low-quality thumbnails (~15 KB each) kept warm for instant browsing
+  const AUDIO_CACHE_CAP_BYTES = 150 * 1024 * 1024; // synced audio clips kept on this device
+  const CACHE_CAP_BYTES = PHOTO_CACHE_CAP_BYTES;
   const VIDEO_CACHE_CAP_BYTES = 2 * 1024 * 1024 * 1024; // synced video parts kept on this device (parts are never held in memory whole)
   const VERIFY_EVERY = 12;                   // video parts sent between two checks of what the bucket really holds
   const VERIFY_ROUNDS = 4;                   // how many times a part the bucket lost is sent again before giving up
-  let cacheCap = CACHE_CAP_BYTES;
+  let cacheCap = PHOTO_CACHE_CAP_BYTES;
   let videoCap = VIDEO_CACHE_CAP_BYTES;
   const isPartName = (name) => /\.\d{5}$/.test(name);
+  const isThumbName = (name) => /\.th$/.test(name);
   const baseOf = (name) => String(name).split('.')[0];
   // Bases of videos that are being added to a note right now. Their parts are on this device but the note
   // doesn't list them yet, so a save of an older version must not clean them up as strays.
@@ -347,7 +351,7 @@
   let evictWrites = 0;
   function scheduleEvict() {
     evictWrites++;
-    if (evictWrites >= 25) {
+    if (evictWrites >= 5) {
       evictWrites = 0;
       if (evictTimer) { root.clearTimeout(evictTimer); evictTimer = null; }
       evict().catch(() => {});
@@ -358,26 +362,33 @@
       evictTimer = null;
       evictWrites = 0;
       evict().catch(() => {});
-    }, 1500);
+    }, 1200);
   }
 
-  // Keeps this device's copies under the cap by dropping the ones used longest ago.
-  // Files still waiting to upload are never dropped.
+  // Keeps this device's copies under each kind's rolling LRU cap by dropping the ones used longest ago.
+  // Full-res HD photos evict oldest-first so recently viewed photos stay cached without hitting browser limits,
+  // while tiny thumbnails stay warm for instant grid rendering. Pending uploads and pinned offline copies are never dropped.
   async function evict() {
-    const all = ((await req(INFO, 'getAll')) || []).filter((i) => !i.pinned && !isKeyRecord(i));   // the full offline copy is outside the caps
-    // Photos/audio and video parts have a cap each, so a few big videos never push the photos out.
+    const all = ((await req(INFO, 'getAll')) || []).filter((i) => !i.pinned && !isKeyRecord(i));
     const trim = (items, cap) => {
-      let total = items.reduce((n, i) => n + i.size, 0);
+      let total = items.reduce((n, i) => n + (i.size || 0), 0);
       const drop = [];
       if (total <= cap) return drop;
       for (const c of items.filter((i) => !i.pending).sort((a, b) => a.used - b.used)) {
         if (total <= cap) break;
         drop.push(c);
-        total -= c.size;
+        total -= (c.size || 0);
       }
       return drop;
     };
-    const drop = trim(all.filter((i) => i.kind !== 'video'), cacheCap).concat(trim(all.filter((i) => i.kind === 'video'), videoCap));
+    const thumbs = all.filter((i) => i.kind === 'thumb' || isThumbName(i.name));
+    const videos = all.filter((i) => i.kind === 'video' || isPartName(i.name));
+    const audios = all.filter((i) => i.kind === 'audio');
+    const photos = all.filter((i) => i.kind !== 'video' && !isPartName(i.name) && i.kind !== 'thumb' && !isThumbName(i.name) && i.kind !== 'audio');
+    const drop = trim(photos, cacheCap)
+      .concat(trim(thumbs, THUMB_CACHE_CAP_BYTES))
+      .concat(trim(audios, AUDIO_CACHE_CAP_BYTES))
+      .concat(trim(videos, videoCap));
     await cacheDelete(drop);
   }
 
@@ -475,6 +486,29 @@
   function isRef(s) { return typeof s === 'string' && s.startsWith(REF_PREFIX) && BASE_RE.test(s.slice(REF_PREFIX.length)); }
   function refName(s) { return s.slice(REF_PREFIX.length); }
 
+  // Builds a compact low-quality JPEG thumbnail (~8-25 KB, max 360px) from raw image bytes.
+  async function makeThumbBytes(plainBytes, type) {
+    try {
+      if (typeof root.createImageBitmap !== 'function' || !root.document) return null;
+      const blob = new root.Blob([plainBytes], { type: type || 'image/jpeg' });
+      const bitmap = await root.createImageBitmap(blob);
+      const scale = Math.min(1, 360 / Math.max(bitmap.width, bitmap.height));
+      const canvas = root.document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      if (bitmap.close) bitmap.close();
+      const small = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.62));
+      if (!small) return null;
+      return new Uint8Array(await blobBytes(small));
+    } catch (e) {
+      return null;
+    }
+  }
+
   // content: { title, body, html, images: [dataUrl], audio: { id: {data, dur, name} }, drawing }
   // -> { content (references instead of data), keep: [names], bytes: total stored in B2 }
   async function externalize(noteId, content, locked, onPrepare) {
@@ -568,7 +602,17 @@
         const name = randomName();
         const sha = await sha256Hex(stored);
         await cachePut(noteId, name, stored, true, { kind, sha, plainSha, t: type, iv, keyB64 });
-        e = { name, t: type, n: stored.length, h: sha, iv, enc: true, keyB64, plainSha };
+        let thMeta = null;
+        if (kind === 'photo') {
+          const thPlain = await makeThumbBytes(bytes, type);
+          if (thPlain && thPlain.length > 0) {
+            const thEnc = await encryptBytes(key, thPlain);
+            const thSha = await sha256Hex(thEnc.bytes);
+            await cachePut(noteId, name + '.th', thEnc.bytes, true, { kind: 'thumb', sha: thSha, t: 'image/jpeg', iv: thEnc.iv, keyB64 });
+            thMeta = { n: thEnc.bytes.length, h: thSha, iv: thEnc.iv };
+          }
+        }
+        e = { name, t: type, n: stored.length, h: sha, iv, enc: true, keyB64, plainSha, ...(thMeta ? { th: thMeta } : {}) };
         idx.set(dataUrl, e);
         sIdx.set(plainSha, e);
       } else if (!(await infoGet(noteId, e.name))) {
@@ -587,9 +631,15 @@
       const entry = { t: e.t, n: e.n };
       if (e.h) entry.h = e.h;
       if (e.iv) entry.iv = e.iv;
+      if (e.th) entry.th = e.th;
       manifest[e.name] = entry;
       kinds[e.name] = kind;
       sizes[e.name] = e.n;
+      if (e.th) {
+        const thName = e.name + '.th';
+        kinds[thName] = 'thumb';
+        sizes[thName] = e.th.n;
+      }
       return REF_PREFIX + e.name;
     }
 
@@ -611,6 +661,13 @@
           const entry = { t: em.t, n: em.n };
           if (em.h) entry.h = em.h;
           if (em.iv) { entry.iv = em.iv; usedKey = true; }
+          if (em.th) {
+            entry.th = em.th;
+            if (em.th.iv) usedKey = true;
+            const thName = name + '.th';
+            kinds[thName] = 'thumb';
+            sizes[thName] = em.th.n;
+          }
           manifest[name] = entry;
           kinds[name] = 'photo';
           sizes[name] = em.n;
@@ -629,7 +686,10 @@
     }
     out.media = manifest;
     const keep = Object.keys(manifest);
-    let bytes = keep.reduce((n, k) => n + manifest[k].n, 0);
+    for (const k of Object.keys(manifest)) {
+      if (manifest[k] && manifest[k].th) keep.push(k + '.th');
+    }
+    let bytes = Object.keys(manifest).reduce((n, k) => n + manifest[k].n + (manifest[k].th ? manifest[k].th.n : 0), 0);
 
     // Videos: each is already a list of parts on this device (video.js made them when it was added). All that
     // is left to do here is make sure they are in the right form - encrypted if the note is locked - and list
@@ -818,6 +878,99 @@
       const type = entryMeta.t || 'image/jpeg';
       const blob = new root.Blob([plain], { type });
       return { blob, type, size: plain.length };
+    })().finally(() => { inFlightLoads.delete(flightKey); });
+    inFlightLoads.set(flightKey, p);
+    return p;
+  }
+
+  // Loads ONLY the low-quality thumbnail (~15 KB) for a photo so opening/scrolling a note
+  // never downloads or holds full-resolution HD photos in RAM.
+  // For older photos created before v1.17.0 (no entryMeta.th), falls back to loadOne once,
+  // builds a local thumbnail, caches it encrypted (if the note has a key), and reuses it thereafter.
+  async function loadThumb(noteId, name, entryMeta, keyB64) {
+    if (!entryMeta) throw new Error('A photo in this note has no record — the note looks damaged.');
+    const thName = name + '.th';
+    const flightKey = noteId + '/' + thName;
+    if (inFlightLoads.has(flightKey)) return inFlightLoads.get(flightKey);
+    const p = (async () => {
+      const kB64 = keyB64 || await loadNoteKey(noteId);
+      const thMeta = entryMeta.th || null;
+
+      // Case 1: photo has a persisted B2 thumbnail (v1.17.0+)
+      if (thMeta) {
+        const key = thMeta.iv ? (kB64 ? await importKey(kB64) : null) : null;
+        if (thMeta.iv && !key) throw new Error('This note’s media is encrypted but its key is missing.');
+        let stored = await cacheGet(noteId, thName).catch(() => null);
+        let fromCache = !!stored;
+        if (stored) {
+          const badSize = !!(thMeta.n && stored.length !== thMeta.n);
+          const badHash = !badSize && !!(thMeta.h && (await sha256Hex(stored)) !== thMeta.h);
+          if (badSize || badHash) {
+            await cacheDelete([{ id: idOf(noteId, thName) }]).catch(() => {});
+            stored = null;
+            fromCache = false;
+          }
+        }
+        const fetchFresh = async () => {
+          let bytes;
+          try { bytes = await downloadBytes(noteId, thName); } catch (e) {
+            if (e.isNetworkError) throw notAvailableOffline(e);
+            throw e;
+          }
+          if (thMeta.n && bytes.length !== thMeta.n) throw new Error('Thumbnail came back the wrong size.');
+          if (thMeta.h && await sha256Hex(bytes) !== thMeta.h) throw new Error('Thumbnail came back damaged.');
+          await cachePut(noteId, thName, bytes, false, { sha: thMeta.h || '', kind: 'thumb', t: 'image/jpeg', iv: thMeta.iv || null, keyB64: thMeta.iv ? kB64 : null }).catch(() => {});
+          return bytes;
+        };
+        if (!stored) stored = await fetchFresh();
+        let plain = stored;
+        if (thMeta.iv) {
+          try {
+            plain = await decryptBytes(key, thMeta.iv, stored);
+          } catch (decErr) {
+            if (!fromCache) throw decErr;
+            await cacheDelete([{ id: idOf(noteId, thName) }]).catch(() => {});
+            stored = await fetchFresh();
+            plain = await decryptBytes(key, thMeta.iv, stored);
+          }
+        }
+        return { blob: new root.Blob([plain], { type: 'image/jpeg' }), type: 'image/jpeg', fromThumb: true };
+      }
+
+      // Case 2: legacy photo (pre-v1.17.0) — check locally generated thumbnail cache first
+      const localInfo = await infoGet(noteId, thName).catch(() => null);
+      if (localInfo) {
+        const localStored = await cacheGet(noteId, thName).catch(() => null);
+        if (localStored) {
+          try {
+            let plain = localStored;
+            if (localInfo.iv) {
+              const key = kB64 ? await importKey(kB64) : null;
+              if (key) plain = await decryptBytes(key, localInfo.iv, localStored);
+              else plain = null;
+            }
+            if (plain) return { blob: new root.Blob([plain], { type: 'image/jpeg' }), type: 'image/jpeg', fromThumb: true };
+          } catch (e) { /* regenerate below */ }
+        }
+      }
+
+      // Fallback: load original once, derive & cache a tiny local thumbnail
+      const full = await loadOne(noteId, name, entryMeta, kB64);
+      const rawBytes = new Uint8Array(await blobBytes(full.blob));
+      const thPlain = await makeThumbBytes(rawBytes, full.type);
+      if (thPlain && thPlain.length > 0) {
+        try {
+          if (kB64) {
+            const key = await importKey(kB64);
+            const thEnc = await encryptBytes(key, thPlain);
+            await cachePut(noteId, thName, thEnc.bytes, false, { kind: 'thumb', t: 'image/jpeg', iv: thEnc.iv, keyB64: kB64 });
+          } else {
+            await cachePut(noteId, thName, thPlain, false, { kind: 'thumb', t: 'image/jpeg' });
+          }
+        } catch (e) { /* best-effort */ }
+        return { blob: new root.Blob([thPlain], { type: 'image/jpeg' }), type: 'image/jpeg', fromThumb: true };
+      }
+      return { blob: full.blob, type: full.type, fromThumb: false };
     })().finally(() => { inFlightLoads.delete(flightKey); });
     inFlightLoads.set(flightKey, p);
     return p;
@@ -1153,9 +1306,9 @@
   }
 
   root.KSMedia = {
-    REF_PREFIX, NAME_RE, MAX_ITEM_BYTES, CACHE_CAP_BYTES, VIDEO_CACHE_CAP_BYTES,
+    REF_PREFIX, NAME_RE, MAX_ITEM_BYTES, CACHE_CAP_BYTES, PHOTO_CACHE_CAP_BYTES, VIDEO_CACHE_CAP_BYTES,
     available, enabled,
-    isRef, refName, loadOne, inflateLazy, externalize, inflate, uploadPending, pendingKinds, describe, reconcile, dropNote,
+    isRef, refName, isThumbName, loadOne, loadThumb, inflateLazy, externalize, inflate, uploadPending, pendingKinds, describe, reconcile, dropNote,
     prefetchNote, attachToBundle, cacheBytesUsed,
     sweepOrphans, noteKey,
     hold(base) { heldBases.add(base); }, release(base) { heldBases.delete(base); },

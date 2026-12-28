@@ -2682,6 +2682,182 @@
   .lightbox.is-loading .lightbox-spin {
     display: block;
   }
+  .lightbox-hd-badge {
+    position: absolute;
+    top: max(18px, env(safe-area-inset-top));
+    left: 50%;
+    transform: translateX(-50%);
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 14px;
+    border-radius: 999px;
+    background: rgba(18, 28, 25, 0.82);
+    color: #FFFFFF;
+    font-size: 0.8125rem;
+    font-weight: 500;
+    letter-spacing: 0.01em;
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+    pointer-events: none;
+    z-index: 5;
+  }
+  .lightbox-hd-badge.hidden { display: none; }
+  .lightbox-hd-spin, .fv-spin {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    border: 2px solid rgba(255, 255, 255, 0.28);
+    border-top-color: #FFFFFF;
+    animation: ks-spin 0.75s linear infinite;
+    flex-shrink: 0;
+  }
+
+  /* ---------- Files & Folders panel ---------- */
+  .files-panel { margin-top: 4px; }
+  .files-panel.hidden { display: none; }
+  .files-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .files-toolbar .btn { padding: 8px 13px; font-size: 0.875rem; display: inline-flex; align-items: center; gap: 6px; }
+  .files-upload-bar {
+    margin-bottom: 12px;
+    padding: 10px 14px;
+    border-radius: 12px;
+    background: var(--card);
+    border: 1px solid var(--border);
+  }
+  .files-upload-bar.hidden { display: none; }
+  .files-upload-label { font-size: 0.8125rem; color: var(--ink); margin-bottom: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .files-upload-track { height: 5px; border-radius: 999px; background: var(--border); overflow: hidden; }
+  .files-upload-fill { height: 100%; width: 0%; background: var(--pine); transition: width 0.15s ease; }
+  .files-breadcrumbs {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    margin-bottom: 12px;
+    padding: 8px 12px;
+    border-radius: 12px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    font-size: 0.875rem;
+  }
+  .files-crumb {
+    border: none;
+    background: transparent;
+    color: var(--pine);
+    font: inherit;
+    font-weight: 500;
+    cursor: pointer;
+    padding: 3px 6px;
+    border-radius: 6px;
+  }
+  .files-crumb:hover { background: var(--paper); }
+  .files-crumb.is-current { color: var(--ink); font-weight: 600; cursor: default; }
+  .files-crumb-sep { color: var(--ink-muted); user-select: none; }
+  .files-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 12px;
+  }
+  .file-card {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 10px 10px 10px 12px;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+  .file-card:hover { border-color: var(--pine); box-shadow: 0 2px 10px rgba(33, 66, 58, 0.08); }
+  .file-card-open {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    cursor: pointer;
+  }
+  .file-card-icon, .file-card-thumb {
+    width: 44px;
+    height: 44px;
+    border-radius: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    overflow: hidden;
+    background: var(--paper);
+    color: var(--pine);
+  }
+  .file-card-icon.is-folder { background: rgba(186, 138, 44, 0.14); color: #A67418; }
+  .file-card-icon.is-video { background: rgba(33, 66, 58, 0.12); color: var(--pine); }
+  .file-card-icon.is-audio { background: rgba(114, 72, 166, 0.12); color: #6B469B; }
+  .file-card-icon.is-archive { background: rgba(180, 90, 40, 0.12); color: #9E4B20; }
+  .file-card-icon svg, .file-card-thumb svg { width: 22px; height: 22px; }
+  .file-card-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .file-card-info { flex: 1; min-width: 0; }
+  .file-card-name { font-weight: 600; font-size: 0.9375rem; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .file-card-sub { font-size: 0.78rem; color: var(--ink-muted); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .file-card-actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+  .files-empty { grid-column: 1 / -1; }
+
+  /* ---------- Inline File Viewer modal ---------- */
+  .fv-modal { max-width: 820px; width: min(94vw, 820px); max-height: 90vh; display: flex; flex-direction: column; }
+  .fv-body {
+    flex: 1;
+    min-height: 220px;
+    overflow: auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    background: var(--paper);
+    border-radius: 12px;
+    position: relative;
+  }
+  .fv-img-wrap { position: relative; display: flex; align-items: center; justify-content: center; width: 100%; }
+  .fv-img { max-width: 100%; max-height: 62vh; border-radius: 8px; object-fit: contain; display: block; }
+  .fv-hd-badge {
+    position: absolute;
+    top: 10px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    border-radius: 999px;
+    background: rgba(18, 28, 25, 0.82);
+    color: #FFFFFF;
+    font-size: 0.8rem;
+    font-weight: 500;
+  }
+  .fv-hd-badge.hidden { display: none; }
+  .fv-video { width: 100%; max-height: 62vh; border-radius: 8px; background: #000; }
+  .fv-audio-wrap { display: flex; flex-direction: column; align-items: center; gap: 16px; width: 100%; padding: 24px 8px; }
+  .fv-audio-icon { width: 64px; height: 64px; border-radius: 18px; background: rgba(33, 66, 58, 0.12); color: var(--pine); display: flex; align-items: center; justify-content: center; }
+  .fv-audio-icon svg { width: 32px; height: 32px; }
+  .fv-audio { width: min(100%, 440px); }
+  .fv-text { width: 100%; max-height: 58vh; overflow: auto; margin: 0; padding: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.82rem; line-height: 1.5; white-space: pre-wrap; word-break: break-word; background: var(--card); border-radius: 8px; border: 1px solid var(--border); color: var(--ink); }
+  .fv-generic { text-align: center; padding: 24px 12px; }
+  .fv-generic-icon { width: 64px; height: 64px; margin: 0 auto 12px; border-radius: 16px; background: var(--card); border: 1px solid var(--border); color: var(--pine); display: flex; align-items: center; justify-content: center; }
+  .fv-generic-icon svg { width: 32px; height: 32px; }
+  .fv-generic-name { font-weight: 600; color: var(--ink); margin: 0 0 4px; word-break: break-word; }
+  .fv-generic-sub { font-size: 0.84rem; color: var(--ink-muted); margin: 0; }
+  .fv-loading { display: inline-flex; align-items: center; gap: 10px; color: var(--ink); font-size: 0.9rem; }
+  .fv-loading .fv-spin { border-color: rgba(33, 66, 58, 0.2); border-top-color: var(--pine); }
+  .fv-error { color: var(--danger, #b42318); text-align: center; font-size: 0.9rem; }
+  .fv-meta { font-size: 0.8rem; color: var(--ink-muted); margin: 8px 0 0; }
+  .fv-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; justify-content: flex-end; }
+
   .editor-activity {
     display: grid;
     grid-template-rows: 0fr;
@@ -2851,6 +3027,7 @@
     <div class="tabbar" role="tablist" aria-label="Note views">
       <button type="button" role="tab" id="tab-notes" aria-selected="true" aria-controls="grid-notes" tabindex="0">Notes</button>
       <button type="button" role="tab" id="tab-locked" aria-selected="false" aria-controls="grid-locked" tabindex="-1">Locked</button>
+      <button type="button" role="tab" id="tab-files" aria-selected="false" aria-controls="panel-files" tabindex="-1">Files</button>
     </div>
     <button class="icon-btn" id="btn-settings" title="Settings" aria-label="Settings">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.6V21a2 2 0 1 1-4 0v-.2a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.6-1H3a2 2 0 1 1 0-4h.2a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.6V3a2 2 0 1 1 4 0v.2a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.6 1H21a2 2 0 1 1 0 4h-.2a1.7 1.7 0 0 0-1.5 1z"/></svg>
@@ -2907,6 +3084,22 @@
 
   <section class="grid" id="grid-notes" role="tabpanel" aria-labelledby="tab-notes"></section>
   <section class="grid hidden" id="grid-locked" role="tabpanel" aria-labelledby="tab-locked"></section>
+  <section class="files-panel hidden" id="panel-files" role="tabpanel" aria-labelledby="tab-files">
+    <div class="files-toolbar">
+      <button type="button" class="btn btn-primary" id="btn-files-upload">+ Upload files</button>
+      <button type="button" class="btn btn-ghost" id="btn-files-upload-folder">+ Upload folder</button>
+      <button type="button" class="btn btn-ghost" id="btn-files-new-folder">New folder</button>
+      <button type="button" class="btn btn-ghost" id="btn-files-refresh" title="Refresh files">Refresh</button>
+      <input type="file" id="files-pick-files" multiple hidden>
+      <input type="file" id="files-pick-folder" webkitdirectory directory multiple hidden>
+    </div>
+    <div class="files-upload-bar hidden" id="files-upload-bar" role="status" aria-live="polite">
+      <div class="files-upload-label" id="files-upload-label"></div>
+      <div class="files-upload-track"><div class="files-upload-fill" id="files-upload-fill"></div></div>
+    </div>
+    <nav class="files-breadcrumbs" id="files-breadcrumbs" aria-label="Folder path"></nav>
+    <div class="files-grid" id="files-grid"></div>
+  </section>
 </main>
 
 <!-- Editor: full-screen, not a cramped popup -->
@@ -2918,7 +3111,7 @@
     <span class="editor-topbar-title" id="editor-heading">New note</span>
     <button class="size-chip" id="btn-size" type="button" data-zone="ok" aria-haspopup="dialog" aria-label="Note size">
       <span class="size-icon" id="size-icon" aria-hidden="true"></span>
-      <span class="size-text" id="size-text">0 B / 150 MB</span>
+      <span class="size-text" id="size-text">0 B / 1 GB</span>
       <span class="size-track" aria-hidden="true"><span class="size-fill" id="size-fill"></span></span>
     </button>
     <button class="btn btn-primary" id="btn-save-note">Save</button>
@@ -3039,6 +3232,10 @@
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 6l-6 6 6 6"/></svg>
   </button>
   <img class="lightbox-img" id="lightbox-img" alt="">
+  <div class="lightbox-hd-badge hidden" id="lightbox-hd-badge" role="status" aria-live="polite">
+    <span class="lightbox-hd-spin" aria-hidden="true"></span>
+    <span>Loading HD photo…</span>
+  </div>
   <span class="lightbox-spin" id="lightbox-spin" aria-hidden="true"></span>
   <button class="lightbox-nav lightbox-next" id="btn-lightbox-next" aria-label="Next photo">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 6l6 6-6 6"/></svg>
@@ -3237,10 +3434,10 @@
     </div>
     <div class="modal-body">
       <div class="size-status" id="size-status"></div>
-      <div class="meter" id="size-dialog-meter" role="meter" aria-label="Note size in megabytes" aria-valuemin="0" aria-valuemax="150" aria-valuenow="0" data-zone="ok">
+      <div class="meter" id="size-dialog-meter" role="meter" aria-label="Note size in megabytes" aria-valuemin="0" aria-valuemax="1024" aria-valuenow="0" data-zone="ok">
         <span class="meter-fill" id="size-dialog-fill"></span>
-        <span class="meter-tick" style="left:33.3%"></span>
-        <span class="meter-tick" style="left:66.7%"></span>
+        <span class="meter-tick" style="left:29.3%"></span>
+        <span class="meter-tick" style="left:68.4%"></span>
       </div>
       <ul class="size-rows" id="size-rows"></ul>
       <button type="button" class="btn btn-ghost size-dupes-btn" id="btn-size-find-dupes" hidden>Find duplicate photos</button>
@@ -3250,12 +3447,12 @@
       </div>
       <h3 class="size-legend-title">What the levels mean</h3>
       <ul class="size-legend">
-        <li data-zone="ok"><span data-zone-icon="ok" aria-hidden="true"></span><span><b>Up to 50 MB</b> — comfortable.</span></li>
-        <li data-zone="heavy"><span data-zone-icon="heavy" aria-hidden="true"></span><span><b>50–100 MB</b> — getting heavy: slow to open the first time on a new device or on mobile data.</span></li>
-        <li data-zone="danger"><span data-zone-icon="danger" aria-hidden="true"></span><span><b>100–150 MB</b> — close to the limit.</span></li>
-        <li data-zone="over"><span data-zone-icon="over" aria-hidden="true"></span><span><b>Over 150 MB</b> — can’t be saved.</span></li>
+        <li data-zone="ok"><span data-zone-icon="ok" aria-hidden="true"></span><span><b>Up to 300 MB</b> — comfortable (photos load as lightweight thumbnails; full HD loads only when tapped).</span></li>
+        <li data-zone="heavy"><span data-zone-icon="heavy" aria-hidden="true"></span><span><b>300–700 MB</b> — getting heavy.</span></li>
+        <li data-zone="danger"><span data-zone-icon="danger" aria-hidden="true"></span><span><b>700 MB–1 GB</b> — close to the limit.</span></li>
+        <li data-zone="over"><span data-zone-icon="over" aria-hidden="true"></span><span><b>Over 1 GB</b> — can’t be saved.</span></li>
       </ul>
-      <p class="hint">The size is the whole note: its text and drawing plus its photos and audio. One photo or clip can be up to 90 MB, and the written part alone up to 25 MB. Videos are stored separately in parts and don’t count toward the 150 MB note cap.</p>
+      <p class="hint">The size is the whole note: its text and drawing plus its photos and audio. Photos stay as compact thumbnails in memory and only load full HD when you tap them, with older cached HD photos automatically evicted. One photo or clip can be up to 90 MB, and the written part alone up to 25 MB. Videos are stored separately in parts (up to 2 GB each) and don’t count toward the 1 GB note cap.</p>
     </div>
   </div>
 </div>
@@ -3529,7 +3726,29 @@
 <script src="player.js"></script>
 <script src="devices.js"></script>
 <script src="offline.js"></script>
+<!-- File viewer modal (Files tab: inline Image / Video / Audio / Text / Download) -->
+<div class="overlay hidden" id="overlay-file-viewer">
+  <div class="modal fv-modal" role="dialog" aria-modal="true" aria-labelledby="file-viewer-title">
+    <div class="modal-head">
+      <h2 id="file-viewer-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">File</h2>
+      <button class="icon-btn" id="btn-file-viewer-close" aria-label="Close">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="modal-body" style="display:flex;flex-direction:column;min-height:0;">
+      <div class="fv-body" id="file-viewer-body"></div>
+      <p class="fv-meta" id="file-viewer-meta"></p>
+      <div class="fv-actions">
+        <button type="button" class="btn btn-primary" id="btn-file-viewer-download">Download</button>
+        <button type="button" class="btn btn-ghost" id="btn-file-viewer-rename">Rename</button>
+        <button type="button" class="btn btn-ghost" id="btn-file-viewer-delete">Delete</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <script src="amr.js"></script>
+<script src="files.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

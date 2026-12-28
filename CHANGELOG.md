@@ -6,6 +6,13 @@ All notable changes to this project are recorded here, following
 small — gets a version bump. If the version number hasn't moved,
 nothing changed; that's the whole point of keeping one.
 
+## v1.17.0 — 2026-12-28
+
+- **Thumbnail-only grid loading & on-demand HD photo viewer.** Photos now save a compact encrypted ~360px JPEG thumbnail (`<name>.th`) alongside the full-resolution original. Opening and scrolling notes only loads tiny thumbnails into RAM (`KSMedia.loadThumb`), never downloading full HD photos until you tap one; tapping a photo opens the lightbox immediately with the low-quality preview plus a **"Loading HD photo…"** indicator, then seamlessly swaps in the full HD image once loaded (with backward-compatible local thumbnail caching for older notes).
+- **Photo-only rolling LRU cache eviction & 1 GB per-note limit.** Separated full-res HD photo caching (`120 MB` rolling LRU cap, automatically evicting oldest-viewed synced HD photos as newer ones load) from tiny thumbnails (`60 MB` cap) and audio (`150 MB` cap), tightened RAM lightbox LRU to 6 HD photos, and raised the per-note limit from **150 MB** to **1 GB**.
+- **New "Files" section for arbitrary files & nested folders (`files.js`).** Added a dedicated **Files** tab supporting uploads of any file type (ZIPs, PDFs, APKs, docs, videos, audio, photos, up to 2 GB per file in 8 MB chunks) as well as full folder uploads (`webkitdirectory`) that preserve nested folder/subfolder hierarchies, breadcrumb navigation, manual folder creation, rename, and recursive delete. Clicking images (preview + "Loading HD photo…"), videos, audio (including `.awb`/`.amr`), or text files opens them inline right inside the app.
+- Service worker cache v47.
+
 ## v1.16.15 — 2026-12-27
 
 - **Fixed false "unsaved changes from an earlier session" banner & permanent paragraph loss on Resume.** Tagged local drafts with a per-session ID (`CURRENT_SESSION_ID`) and tracked per-note `lastLocalSaveAt` timestamps in the local cache so `checkForRecoverableDrafts()` and `maybeOfferDraftRestore()` never surface drafts from the current session, notes currently open or saving/queued, or stale drafts older than (or identical to) a completed save. Auto-hides `#draft-banner` the instant its draft is cleared, re-reads fresh draft state on Resume instead of trusting a stale closure, clears lingering drafts on unchanged Save/close, and backs up queued mid-upload edits (`state.queued`) so an abrupt close never reverts to an older draft.

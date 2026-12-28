@@ -215,6 +215,7 @@
     }
     for (const n of names) {
       if (PART_RE.test(n)) out.set(n, 'video');
+      else if (/\.th$/.test(n)) out.set(n, 'image');
       else if (imgs.has(n)) out.set(n, 'image');
       else if (auds.has(n)) out.set(n, 'audio');
       else if (plain && plain.media && plain.media[n]) out.set(n, /^audio\//i.test(plain.media[n].t || '') ? 'audio' : 'image');

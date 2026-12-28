@@ -257,12 +257,12 @@ async function fileToStoredDataURL(file, mode) {
  *   100 MB  from here you are close to the limit.
  * ------------------------------------------------------------------- */
 const MB = 1024 * 1024;
-const NOTE_TOTAL_LIMIT = 150 * MB;
-const NOTE_HEAVY_BYTES = 50 * MB;
-const NOTE_DANGER_BYTES = 100 * MB;
+const NOTE_TOTAL_LIMIT = 1024 * MB;
+const NOTE_HEAVY_BYTES = 300 * MB;
+const NOTE_DANGER_BYTES = 700 * MB;
 const NOTE_TEXT_LIMIT = 25 * MB;
 const MEDIA_ITEM_MAX_BYTES = 90 * MB;
-const NOTE_LIMIT_LABEL = '150 MB';
+const NOTE_LIMIT_LABEL = '1 GB';
 function limitWord() { return 'the ' + NOTE_LIMIT_LABEL + ' limit'; }
 const STORAGE_WARN_RATIO = 0.7;
 const STORAGE_DANGER_RATIO = 0.9;
@@ -1152,6 +1152,7 @@ function hide(id) {
     try { onCancel(); } catch (e) { /* ignore cancel handler errors */ }
   }
   if (id === 'overlay-editor') { autoConvertToken++; editorActivityHide(0); clearAudioUrls(); clearThumbUrls(); closeVideoPlayer(); stopVideoStatusTimer(); }
+  if (id === 'overlay-file-viewer' && window.KSFiles) { const fb = document.getElementById('file-viewer-body'); if (fb) { fb.querySelectorAll('video, audio').forEach((m) => { try { m.pause(); } catch (e) {} }); } }
   setPasswordsHidden(el); // never leave a password showing behind a closed dialog
   applyViewportFix();
   if (wasInStack && dialogStack.length === 0 && overlayHistoryDepth > 0) syncOverlayHistoryOnClose();
@@ -2583,12 +2584,20 @@ function switchView(view) {
   currentView = view;
   const tabNotes = document.getElementById('tab-notes');
   const tabLocked = document.getElementById('tab-locked');
+  const tabFiles = document.getElementById('tab-files');
   tabNotes.setAttribute('aria-selected', String(view === 'notes'));
   tabLocked.setAttribute('aria-selected', String(view === 'locked'));
+  if (tabFiles) tabFiles.setAttribute('aria-selected', String(view === 'files'));
   tabNotes.tabIndex = view === 'notes' ? 0 : -1;
   tabLocked.tabIndex = view === 'locked' ? 0 : -1;
+  if (tabFiles) tabFiles.tabIndex = view === 'files' ? 0 : -1;
   document.getElementById('grid-notes').classList.toggle('hidden', view !== 'notes');
   document.getElementById('grid-locked').classList.toggle('hidden', view !== 'locked');
+  const panelFiles = document.getElementById('panel-files');
+  if (panelFiles) panelFiles.classList.toggle('hidden', view !== 'files');
+  const composer = document.getElementById('btn-new-note');
+  if (composer) composer.classList.toggle('hidden', view === 'files');
+  if (view === 'files' && window.KSFiles) KSFiles.onShow();
 }
 
 /* ---------------------------------------------------------------------
@@ -2629,7 +2638,7 @@ const thumbQueue = [];
 let thumbActive = 0;
 let thumbObserver = null;
 const thumbPending = new Map(); // sig -> Promise<string>
-const LAZY_PHOTO_LRU_MAX = 8;
+const LAZY_PHOTO_LRU_MAX = 6;
 
 function getLazyPhotoUrl(src) {
   const url = lazyPhotoUrls.get(src);
@@ -2677,17 +2686,24 @@ async function makeThumbURL(src, noteId) {
   if (thumbPending.has(sig)) return thumbPending.get(sig);
   const pending = (async () => {
     let blob = null;
+    let alreadyThumb = false;
     if (isLazyPhotoRef(src)) {
       const name = KSMedia.refName(src);
       const meta = editorMediaManifest && editorMediaManifest[name];
-      const loaded = await KSMedia.loadOne(noteId, name, meta, editorMediaKey);
+      const loaded = KSMedia.loadThumb
+        ? await KSMedia.loadThumb(noteId, name, meta, editorMediaKey)
+        : await KSMedia.loadOne(noteId, name, meta, editorMediaKey);
       blob = loaded.blob;
+      alreadyThumb = !!loaded.fromThumb;
     } else {
       try { blob = await (await fetch(src)).blob(); } catch (e) { blob = null; }
     }
     let url = src;
     let createdBlobUrl = false;
-    if (blob) {
+    if (blob && alreadyThumb) {
+      url = URL.createObjectURL(blob);
+      createdBlobUrl = true;
+    } else if (blob) {
       try {
         const bitmap = await createImageBitmap(blob);
         const scale = Math.min(1, 360 / Math.max(bitmap.width, bitmap.height));
@@ -3557,7 +3573,17 @@ function openLightbox(id) {
   show('overlay-lightbox');
 }
 
-function closeLightbox() { const img = document.getElementById('lightbox-img'); if (img) img.removeAttribute('src'); hide('overlay-lightbox'); }
+function setLightboxHdLoading(loading) {
+  const badge = document.getElementById('lightbox-hd-badge');
+  if (badge) badge.classList.toggle('hidden', !loading);
+}
+
+function closeLightbox() {
+  setLightboxHdLoading(false);
+  const img = document.getElementById('lightbox-img');
+  if (img) img.removeAttribute('src');
+  hide('overlay-lightbox');
+}
 
 function lightboxStep(delta) {
   const total = photoIdsInBody().length;
@@ -3580,27 +3606,51 @@ function renderLightbox() {
   if (isLazyPhotoRef(src)) {
     const readyFull = getLazyPhotoUrl(src);
     if (readyFull) {
+      setLightboxHdLoading(false);
       imgEl.src = readyFull;
     } else {
-      if (thumb) imgEl.src = thumb; else imgEl.removeAttribute('src');
+      // Immediately display the low-quality thumbnail (fetching it if not yet in RAM)
+      // and show the "Loading HD photo..." indicator until the full-resolution image arrives.
+      if (thumb) {
+        imgEl.src = thumb;
+      } else {
+        imgEl.removeAttribute('src');
+        makeThumbURL(src, targetNoteId).then((tUrl) => {
+          if (lightboxIndex === targetIdx && editingNoteId === targetNoteId && !document.getElementById('overlay-lightbox').classList.contains('hidden') && !getLazyPhotoUrl(src)) {
+            imgEl.src = tUrl;
+          }
+        }).catch(() => {});
+      }
+      setLightboxHdLoading(true);
       resolveLazyBlob(src, targetNoteId).then(({ fullUrl }) => {
         if (lightboxIndex === targetIdx && editingNoteId === targetNoteId && !document.getElementById('overlay-lightbox').classList.contains('hidden')) {
           imgEl.src = fullUrl;
+          setLightboxHdLoading(false);
         }
       }).catch((e) => {
-        if (lightboxIndex === targetIdx) toast((e && e.message) || 'Could not load photo');
+        if (lightboxIndex === targetIdx && editingNoteId === targetNoteId && !document.getElementById('overlay-lightbox').classList.contains('hidden')) {
+          setLightboxHdLoading(false);
+          if (thumb || imgEl.getAttribute('src')) toast('Showing preview — connect to load HD photo.');
+          else toast((e && e.message) || 'Could not load photo');
+        }
       });
     }
   } else if (thumb && thumb !== src) {
+    setLightboxHdLoading(true);
     imgEl.src = thumb;
     const fullImg = new Image();
     fullImg.onload = () => {
       if (lightboxIndex === targetIdx && editingNoteId === targetNoteId && !document.getElementById('overlay-lightbox').classList.contains('hidden')) {
         imgEl.src = src;
+        setLightboxHdLoading(false);
       }
+    };
+    fullImg.onerror = () => {
+      if (lightboxIndex === targetIdx) setLightboxHdLoading(false);
     };
     fullImg.src = src;
   } else {
+    setLightboxHdLoading(false);
     imgEl.src = src;
   }
   document.getElementById('lightbox-caption').textContent =
@@ -4856,6 +4906,7 @@ const FORCE_REFRESH_SHELL_FILES = [
   './offline.js',
   './amr.js',
   './amr-worker.js',
+  './files.js',
   './manifest.json',
   './icon-192.png',
   './icon-512.png',
@@ -5077,12 +5128,14 @@ function wireStaticEvents() {
 
   const tabNotes = document.getElementById('tab-notes');
   const tabLocked = document.getElementById('tab-locked');
+  const tabFiles = document.getElementById('tab-files');
   tabNotes.addEventListener('click', () => switchView('notes'));
   tabLocked.addEventListener('click', () => switchView('locked'));
+  if (tabFiles) tabFiles.addEventListener('click', () => switchView('files'));
   const tabbar = tabNotes.parentElement;
   if (tabbar) {
     tabbar.addEventListener('keydown', (e) => {
-      const tabs = [tabNotes, tabLocked].filter((t) => !t.hidden);
+      const tabs = [tabNotes, tabLocked, tabFiles].filter((t) => t && !t.hidden);
       if (tabs.length < 2) return;
       const idx = tabs.indexOf(document.activeElement);
       if (idx < 0) return;
@@ -5093,7 +5146,7 @@ function wireStaticEvents() {
       else if (e.key === 'End') next = tabs[tabs.length - 1];
       if (next) {
         e.preventDefault();
-        switchView(next.id === 'tab-locked' ? 'locked' : 'notes');
+        switchView(next.id === 'tab-locked' ? 'locked' : (next.id === 'tab-files' ? 'files' : 'notes'));
         next.focus();
       }
     });
@@ -5491,7 +5544,7 @@ function updateSizeMeter() {
   document.getElementById('size-icon').innerHTML = ZONE_ICON[zone];
   document.getElementById('size-text').textContent = `${formatBytes(b.total)} / ${NOTE_LIMIT_LABEL}`;
   document.getElementById('size-fill').style.transform = `scaleX(${Math.min(1, b.total / NOTE_TOTAL_LIMIT).toFixed(4)})`;
-  btn.setAttribute('aria-label', `Note size: ${formatBytes(b.total)} of 150 megabytes. ${ZONE_WORD[zone]}. Open details.`);
+  btn.setAttribute('aria-label', `Note size: ${formatBytes(b.total)} of 1 gigabyte. ${ZONE_WORD[zone]}. Open details.`);
   const dupToolbarBtn = document.getElementById('btn-find-dupes');
   if (dupToolbarBtn) dupToolbarBtn.style.display = b.photoCount >= 2 ? '' : 'none';
   if (!document.getElementById('overlay-size').classList.contains('hidden')) renderSizeDialog(b);

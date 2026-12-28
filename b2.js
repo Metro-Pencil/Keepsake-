@@ -34,7 +34,7 @@
   // A media file is 32 hex characters. A video is stored as many small parts, each named
   // <video's 32 hex>.<part number, 5 digits> - the name itself tags which video a part belongs to and where
   // it goes, so the bucket stays self-describing even without the note that lists them.
-  const NAME_RE = /^[a-f0-9]{32}(?:\.\d{5})?$/;
+  const NAME_RE = /^[a-f0-9]{32}(?:\.\d{5}|\.th)?$/;
   const ORPHAN_GRACE_MS = 60 * 60 * 1000; // an unreferenced upload is only swept after an hour
   const META_CACHE_KEY = 'ks_b2_metacache';
   const CLOCK_KEY = 'ks_b2_clockoffset';
