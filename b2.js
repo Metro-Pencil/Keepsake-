@@ -472,7 +472,7 @@
         return await putBytesOnce(key, bytes, hash, onProgress, opts);
       } catch (e) {
         lastErr = e;
-        if (e.code === 'RequestTimeTooSkewed' && e._gotServerDate && clock.known() && !clockRetried && attempt === 0) {
+        if (e.code === 'RequestTimeTooSkewed' && e._gotServerDate && clock.known() && !clockRetried) {
           clockRetried = true;
           if (onProgress) onProgress(0, bytes.length);
           attempt--;
@@ -641,9 +641,12 @@
       }
       let reachable = false;
       try { await root.fetch('https://' + host + '/', { mode: 'no-cors', cache: 'no-store' }); reachable = true; } catch (e2) { /* unreachable */ }
+      const detail = (root.KSNative && root.KSNative.isNative && e && e.message && !/^Failed to fetch/i.test(e.message))
+        ? ' (' + e.message + ')'
+        : '';
       return reachable
         ? { ok: false, kind: 'cors', message: 'Backblaze answered, but this page isn\u2019t allowed to talk to the bucket. Add the CORS rule from the README (it must list ' + root.location.origin + ').' }
-        : { ok: false, kind: 'network', message: 'Couldn\u2019t reach ' + host + ' \u2014 check the endpoint and your connection.' };
+        : { ok: false, kind: 'network', message: 'Couldn\u2019t reach ' + host + ' \u2014 check the endpoint and your connection.' + detail };
     }
   }
 
@@ -731,7 +734,14 @@
     const key = (meta && meta.contentKey) || contentKey(id);
     const bytes = await getBytesOrNull(key);
     if (!bytes) throw notFound('Note content missing');
-    return JSON.parse(dec.decode(bytes));
+    try {
+      return JSON.parse(dec.decode(bytes));
+    } catch (e) {
+      const err = new Error('Corrupted note content JSON');
+      err.corrupted = true;
+      err.cause = e;
+      throw err;
+    }
   }
 
   async function readVault(id, meta) {
@@ -789,7 +799,15 @@
     assertId(id);
     const metaBytes = await getBytesOrNull(metaKey(id));
     if (!metaBytes) throw notFound('Not found');
-    const meta = JSON.parse(dec.decode(metaBytes));
+    let meta;
+    try {
+      meta = JSON.parse(dec.decode(metaBytes));
+    } catch (e) {
+      const err = new Error('Corrupted note metadata JSON');
+      err.corrupted = true;
+      err.cause = e;
+      throw err;
+    }
     const content = await readContent(id, meta);
     return { meta, content };
   }
@@ -805,7 +823,7 @@
       err.status = 400;
       throw err;
     }
-    const { meta: existing, etag: existingEtag } = await readMetaWithEtag(id); // also refreshes the server clock
+    const { meta: existing } = await readMetaWithEtag(id); // also refreshes the server clock
     const clientId = (typeof body.deviceId === 'string' && body.deviceId) ? body.deviceId : getClientId();
     const sameDevice = !!(existing && existing.updatedBy && existing.updatedBy === clientId);
     // Optimistic concurrency check: if another device saved a newer revision since this edit began,
@@ -965,6 +983,8 @@
   // note, a re-encrypted copy, an abandoned upload). Anything younger than an hour is left alone
   // so a save still in flight can't lose the files it is about to reference.
   async function pruneMedia(noteId, keepNames) {
+    if (!clock.known()) await clock.ensureFresh(60 * 60 * 1000).catch(() => {});
+    if (!clock.known()) return; // never prune against an un-synced local clock
     const keep = new Set(keepNames);
     const cutoff = clock.now() - ORPHAN_GRACE_MS;
     const stale = (await listMedia(noteId)).filter((i) => !keep.has(i.name) && i.modified < cutoff);

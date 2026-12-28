@@ -99,11 +99,13 @@
                 } else if (t6 === 'stsz' && s6 + 12 <= e6) {
                   const defaultSize = readU32(bytes, s6 + 4);
                   const count = readU32(bytes, s6 + 8);
-                  sampleSizes = new Uint32Array(count);
                   if (defaultSize > 0) {
+                    const safeCount = Math.min(count, Math.ceil((bytes.length - s6) / Math.max(1, defaultSize)), 10_000_000);
+                    sampleSizes = new Uint32Array(safeCount);
                     sampleSizes.fill(defaultSize);
                   } else {
                     const maxCount = Math.min(count, Math.floor((e6 - (s6 + 12)) / 4));
+                    sampleSizes = new Uint32Array(maxCount);
                     for (let i = 0; i < maxCount; i++) {
                       sampleSizes[i] = readU32(bytes, s6 + 12 + i * 4);
                     }
@@ -237,12 +239,14 @@
         entry.reject(err);
       }
     };
-    w.onerror = (ev) => {
+    const failWorker = (msg) => {
       worker = null;
-      const err = new Error((ev && ev.message) || 'Audio worker failed');
+      const err = new Error(msg || 'Audio worker failed');
       for (const [, entry] of pending) entry.reject(err);
       pending.clear();
     };
+    w.onerror = (ev) => failWorker((ev && ev.message) || 'Audio worker failed');
+    w.onmessageerror = () => failWorker('Audio worker message error');
     worker = w;
     return w;
   }
@@ -280,7 +284,12 @@
     const kbps = (opts && opts.kbps) || (norm.kind === 'wb' ? 32 : 24);
     const res = await new Promise((resolve, reject) => {
       pending.set(id, { resolve, reject, onProgress });
-      w.postMessage({ id, type: 'amr-to-mp3', kind: norm.kind, kbps, bytes: copy.buffer }, [copy.buffer]);
+      try {
+        w.postMessage({ id, type: 'amr-to-mp3', kind: norm.kind, kbps, bytes: copy.buffer }, [copy.buffer]);
+      } catch (e) {
+        pending.delete(id);
+        reject(e);
+      }
     });
     return {
       blob: new Blob([res.mp3], { type: 'audio/mpeg' }),
@@ -325,6 +334,21 @@
         leftF32 = resampled.getChannelData(0);
         rightF32 = numChannels === 2 ? resampled.getChannelData(1) : null;
       } else {
+        const ratio = sampleRate / targetRate;
+        const resampleLinear = (srcArr) => {
+          const outLen = Math.max(1, Math.round(srcArr.length / ratio));
+          const dst = new Float32Array(outLen);
+          for (let i = 0; i < outLen; i++) {
+            const pos = i * ratio;
+            const i0 = Math.floor(pos);
+            const i1 = Math.min(srcArr.length - 1, i0 + 1);
+            const frac = pos - i0;
+            dst[i] = srcArr[i0] * (1 - frac) + srcArr[i1] * frac;
+          }
+          return dst;
+        };
+        leftF32 = resampleLinear(leftF32);
+        if (rightF32) rightF32 = resampleLinear(rightF32);
         sampleRate = targetRate;
       }
     }
@@ -339,10 +363,15 @@
     const transfer = rightI16 ? [leftI16.buffer, rightI16.buffer] : [leftI16.buffer];
     const res = await new Promise((resolve, reject) => {
       pending.set(id, { resolve, reject, onProgress });
-      w.postMessage(
-        { id, type: 'pcm-to-mp3', sampleRate, kbps, left: leftI16.buffer, right: rightI16 ? rightI16.buffer : null },
-        transfer
-      );
+      try {
+        w.postMessage(
+          { id, type: 'pcm-to-mp3', sampleRate, kbps, left: leftI16.buffer, right: rightI16 ? rightI16.buffer : null },
+          transfer
+        );
+      } catch (e) {
+        pending.delete(id);
+        reject(e);
+      }
     });
     return {
       blob: new Blob([res.mp3], { type: 'audio/mpeg' }),

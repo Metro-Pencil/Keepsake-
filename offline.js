@@ -340,7 +340,7 @@
           work[k].push({ noteId: meta.id, title: meta.title || '', name: it.name, size: it.size, mixed: kinds.get(it.name) === 'mixed' });
         }
         // Files kept here that Backblaze no longer has (deleted elsewhere) are tidied away.
-        for (const h of infoByNote.get(meta.id) || []) if (!listedNames.has(h.name) && !h.pending) await S.cacheDelete([h]).catch(() => {});
+        for (const h of infoByNote.get(meta.id) || []) { const isLiveLocalThumb = (h.kind === 'thumb' || /\.th$/.test(h.name)) && listedNames.has(h.name.replace(/\.th$/, '')); if (!listedNames.has(h.name) && !h.pending && !isLiveLocalThumb) await S.cacheDelete([h]).catch(() => {}); }
         status.stages.plan.done++; emit();
       }
       stage('plan', 'done');
@@ -468,7 +468,7 @@
     }
     if (writeBack.length && root.KSMedia.store.setKinds) root.KSMedia.store.setKinds(writeBack).catch(() => {});
     for (const i of infos) {
-      let k = PART_RE.test(i.name) || i.kind === 'video' ? 'video' : i.kind === 'photo' ? 'image' : i.kind === 'audio' ? 'audio' : resolved.get(i.id);
+      let k = PART_RE.test(i.name) || i.kind === 'video' ? 'video' : (i.kind === 'photo' || i.kind === 'thumb' || /\.th$/.test(i.name)) ? 'image' : i.kind === 'audio' ? 'audio' : resolved.get(i.id);
       if (k !== 'image' && k !== 'audio' && k !== 'video') k = 'mixed';
       out.kinds[k].files++; out.kinds[k].bytes += i.size;
     }
@@ -482,6 +482,7 @@
     stop();
     if (running) { try { await running; } catch (e) { /* ended */ } }
     if (root.KSMedia) await root.KSMedia.store.deleteSynced();
+    if (root.KSFiles && typeof root.KSFiles.clearCache === 'function') await root.KSFiles.clearCache().catch(() => {});
     await dbClear('notes'); await dbClear('partial');
     if (root.clearCachedNoteContents) await root.clearCachedNoteContents();
     lsSet(LS_KEY, '{}');

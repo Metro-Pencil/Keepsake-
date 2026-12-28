@@ -521,7 +521,7 @@
     const videoIds = Object.keys(videos).filter((id) => videos[id] && Array.isArray(videos[id].parts));
     const existingManifest = (content._lazyManifest && typeof content._lazyManifest === 'object') ? content._lazyManifest : ((content.media && typeof content.media === 'object') ? content.media : null);
     const wantsImage = images.some((s) => parseDataURL(s) || isRef(s));
-    const audioIds = Object.keys(audio).filter((id) => audio[id] && parseDataURL(audio[id].data));
+    const audioIds = Object.keys(audio).filter((id) => audio[id] && (parseDataURL(audio[id].data) || isRef(audio[id].data)));
     if (!wantsImage && !audioIds.length && !videoIds.length) return none;
 
     // Every note gets a persistent per-note mediaKey from its first media save, so all new media is
@@ -681,7 +681,24 @@
       out.audio = {};
       for (const id of Object.keys(audio)) {
         const clip = audio[id];
-        if (clip && parseDataURL(clip.data)) { out.audio[id] = { ...clip, data: await refFor(clip.data, 'audio') }; tick(); } else out.audio[id] = clip;
+        if (clip && parseDataURL(clip.data)) {
+          out.audio[id] = { ...clip, data: await refFor(clip.data, 'audio') };
+          tick();
+        } else if (clip && isRef(clip.data)) {
+          const name = refName(clip.data);
+          const em = existingManifest && existingManifest[name];
+          if (em) {
+            const entry = { t: em.t, n: em.n };
+            if (em.h) entry.h = em.h;
+            if (em.iv) { entry.iv = em.iv; usedKey = true; }
+            manifest[name] = entry;
+            kinds[name] = 'audio';
+            sizes[name] = em.n;
+          }
+          out.audio[id] = clip;
+        } else {
+          out.audio[id] = clip;
+        }
       }
     }
     out.media = manifest;
@@ -713,7 +730,7 @@
       }
     }
     if (keyB64 && (locked || usedKey || anyEncVideo || Object.values(out.videos || {}).some((v) => v && v.enc))) out.mediaKey = keyB64;
-    const counts = { photos: out.images.filter((s) => isRef(s)).length, clips: audioIds.length, videos: videoIds.length };
+    const counts = { photos: out.images.filter((s) => isRef(s)).length, clips: Object.values(out.audio || {}).filter((c) => c && isRef(c.data)).length, videos: videoIds.length };
     return { content: out, keep, kinds, sizes, bytes, counts, releaseBases };
   }
 

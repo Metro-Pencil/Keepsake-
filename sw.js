@@ -4,7 +4,7 @@
 // stuck on an old cached version forever. See the "Force refresh" button
 // in Settings for a manual way out of that if a deploy forgets to.
 const CACHE_PREFIX = 'keepsake-shell-';
-const CACHE_NAME = CACHE_PREFIX + 'v50';
+const CACHE_NAME = CACHE_PREFIX + 'v52';
 const DECODER_CACHE = 'keepsake-audio-codecs-v1';
 const CRITICAL_FILES = [
   './',
@@ -20,6 +20,7 @@ const CRITICAL_FILES = [
   './amr.js',
   './amr-worker.js',
   './files.js',
+  './deploy.js',
 ];
 const OPTIONAL_FILES = [
   './manifest.json',
@@ -65,13 +66,13 @@ self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
   // Cache the on-demand AMR-WB/AMR-NB WASM decoder module so .awb/.amr clips play offline too.
-  if ((url.origin === 'https://cdn.jsdelivr.net' || url.origin === 'https://esm.sh') && (url.pathname.includes('amr-decode') || url.pathname.includes('lamejs'))) {
+  if (url.origin === 'https://cdn.jsdelivr.net' || url.origin === 'https://esm.sh') {
     event.respondWith(
       caches.open(DECODER_CACHE).then((cache) =>
         cache.match(event.request).then((cached) => {
           if (cached) return cached;
           return fetch(event.request).then((res) => {
-            if (res && res.ok) cache.put(event.request, res.clone());
+            if (res && res.ok) cache.put(event.request, res.clone()).catch(() => {});
             return res;
           });
         })

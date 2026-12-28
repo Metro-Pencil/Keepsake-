@@ -97,14 +97,22 @@
       r.onerror = () => { dbp = null; rej(r.error); };
     }));
     const run = async (mode, fn) => {
-      const d = await db();
-      return new Promise((res, rej) => {
+      const exec = (d) => new Promise((res, rej) => {
         const tx = d.transaction('kv', mode);
         const out = fn(tx.objectStore('kv'));
         tx.oncomplete = () => res(out && out.result !== undefined ? out.result : undefined);
         tx.onerror = () => rej(tx.error);
         tx.onabort = () => rej(tx.error);
       });
+      try {
+        return await exec(await db());
+      } catch (e) {
+        if (e && e.name === 'InvalidStateError') {
+          dbp = null;
+          return await exec(await db());
+        }
+        throw e;
+      }
     };
     return {
       get: async (k) => { const v = await run('readonly', (s) => s.get(k)); return v === undefined ? null : v; },
@@ -458,7 +466,7 @@
     for (const k of inboxKeys) {                                      // 1. ONLY commands & policies validly signed by the OLD master key get sig2
       const fm = /^devices\/([0-9a-f]{32})\.inbox\.json$/.exec(k);
       const fileId = fm ? fm[1] : '';
-      const inbox = await readJson(k);
+      const inbox = await readJsonStrict(k);
       let touched = false;
       if (inbox && inbox.cmd && inbox.cmd.id === fileId && await cmdValid(master.pub, inbox.cmd)) {
         inbox.cmd.sig2 = await sign(pair.privateKey, cmdText(inbox.cmd));
@@ -748,7 +756,8 @@
     if (!getState().wipePending) return;
     try { root.localStorage.removeItem('ks_offline'); } catch (e) { /* private mode */ }
     if (!root.indexedDB) { patchState({ wipePending: false }); return; }
-    const dbs = ['keepsake-drafts', 'keepsake-media', 'keepsake-offline'];
+    if (root.KSFiles && typeof root.KSFiles.closeDB === 'function') { try { root.KSFiles.closeDB(); } catch (e) {} }
+    const dbs = ['keepsake-drafts', 'keepsake-media', 'keepsake-offline', 'keepsake-files'];
     let remaining = dbs.length;
     let failed = false;
     const finish = (ok) => {
@@ -1414,12 +1423,15 @@
       if (root.openSettings) root.openSettings();
       const settingsOv = doc().getElementById('overlay-settings');
       if (settingsOv) {
+        if (showLock._obs) { try { showLock._obs.disconnect(); } catch (e) {} }
         const obs = new MutationObserver(() => {
           if (settingsOv.classList.contains('hidden')) {
             obs.disconnect();
+            if (showLock._obs === obs) showLock._obs = null;
             if (getState().lock) showLock();
           }
         });
+        showLock._obs = obs;
         obs.observe(settingsOv, { attributes: true, attributeFilter: ['class'] });
       }
     };

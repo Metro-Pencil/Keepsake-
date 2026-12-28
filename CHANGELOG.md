@@ -6,6 +6,26 @@ All notable changes to this project are recorded here, following
 small — gets a version bump. If the version number hasn't moved,
 nothing changed; that's the whole point of keeping one.
 
+## v1.19.3 — 2026-12-28
+
+- **Added One-Click Repo Deployer (`deploy.js`, `index.html`, `sw.js`)**: Ported the in-browser GitHub `.zip` deployer into Settings with Keepsake sanity tests, exact Git SHA-1 diff-only blob uploads, atomic single-commit updates, and GitHub Actions/Pages status polling (`keepsake-shell-v52`).
+
+## v1.19.2 — 2026-12-28
+
+Comprehensive stability, security, and CSS audit release fixing all defects found across v1.18–v1.19.1:
+
+- **Fixed file/folder insert & delete crash (`app.js`)**: Replaced undefined `scheduleAutosave()` with `onEditorContentChanged()` so attaching or removing `<ks-file>` cards autosaves reliably.
+- **Fixed closed-note file attachment corruption (`app.js`)**: Rewrote `ksAppendFileCardToClosedNote()` to preserve `html`, `body`, `audio`, `videos`, `drawing`, `_lazyManifest`, `_lazyMediaKey`, and metadata, and to refuse overwriting locked/encrypted notes in plaintext.
+- **Fixed locked-note file safety & remote wipe (`files.js`, `devices.js`, `offline.js`)**: Disabled unencrypted file attachments inside locked notes; included `keepsake-files` IndexedDB in master remote wipe and Settings "Delete offline data"; wired `KSFiles.deleteForNote()` into note deletion.
+- **Fixed AMR/AWB playback in File Viewer & voice notes (`files.js`, `app.js`, `amr.js`, `sw.js`)**: Fixed `KSAmr.convertAmrToMp3(Uint8Array, {})` call; fixed `voicePlay()` silent-WAV autoplay unlock race; added linear resampler fallback and `stsz` allocation clamping in `amr.js`; cached transitive CDN worker modules in `sw.js` (`keepsake-shell-v51`).
+- **Fixed media externalization & offline thumbnail sync (`media.js`, `offline.js`, `b2.js`)**: Preserved already-externalized `ks-media:` audio references during `externalize()` so `pruneMedia()` never deletes them; protected local legacy `.th` thumbnails during offline sync and classified them as images; guarded `pruneMedia()` with `clock.known()`.
+- **Fixed File Viewer, Folder Browser & CSS tokens (`index.html`, `files.js`)**: Replaced all 15 undefined `--border`/`--ink-muted`/`--brand` CSS variables with `--line`/`--ink-soft`/`--pine`; styled `.fv-head`/`.fv-title`/`.fv-head-actions`; wired `#btn-file-viewer-rename`, `#btn-file-viewer-delete`, and `#file-viewer-meta`; fixed `#editor-activity` `.show` class; fixed `@media (prefers-reduced-motion: reduce)` spinner override; added `dvh` modal sizing and moved modals above `<script>` tags.
+- **Restored PWA icons**: Added `icon-192.png` and `icon-512.png`.
+
+## v1.18.0 – v1.19.1 — 2026-12-28
+
+- Added in-note `<ks-date>` date section headers and inline `<ks-file>` file/folder attachment cards with Folder Browser and File Viewer modals.
+
 ## v1.17.0 — 2026-12-28
 
 - **Thumbnail-only grid loading & on-demand HD photo viewer.** Photos now save a compact encrypted ~360px JPEG thumbnail (`<name>.th`) alongside the full-resolution original. Opening and scrolling notes only loads tiny thumbnails into RAM (`KSMedia.loadThumb`), never downloading full HD photos until you tap one; tapping a photo opens the lightbox immediately with the low-quality preview plus a **"Loading HD photo…"** indicator, then seamlessly swaps in the full HD image once loaded (with backward-compatible local thumbnail caching for older notes).

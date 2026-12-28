@@ -79,7 +79,7 @@ media/{id}/{file}  that note's photos, audio and video (encrypted first if the n
 - Don't put other files under those four prefixes.
 - `devices/` holds the device registry (see **Devices and logins**). It is small: one record and a few log files per device.
 - A video is stored as many small files, not one: see **Videos** below.
-- Photos and audio are separate files (up to about 90 MB each, about 150 MB per note including
+- Photos and audio are separate files (up to about 90 MB each, about 1 GB per note including
   the written part).
 - Deleting a note deletes all of its files. A photo removed from a note is deleted from the
   bucket after an hour (so a save still in flight never loses a file).
@@ -306,7 +306,7 @@ file, so a long clip can't be lost to a phone falling asleep:
   per-note key as photos and audio, and the video's details and poster live inside the encrypted note.
   Locking a note whose video was already uploaded re-encrypts it from this device, or from the bucket
   if needed; the old unencrypted parts are removed from the bucket after the usual one-hour grace.
-- **Limits.** Up to 2 GB per video. Videos don't count toward the 150 MB note limit (that limit is about
+- **Limits.** Up to 2 GB per video. Videos don't count toward the 1 GB note limit (that limit is about
   what the editor holds in memory), but they do count toward your account storage. Playing a video in a
   *locked* note decrypts it into memory first, so very large ones can be heavy on a phone. A phone
   browser must be able to decode the video to compress it or show a poster; other files are kept as they are.
@@ -316,8 +316,8 @@ file, so a long clip can't be lost to a phone falling asleep:
 ## Limits worth knowing
 
 - The editor shows the **whole note's** size next to the Save button: its text and drawing plus
-  its photos and audio, against a limit of 150 MB per note. Comfortable up to 50 MB, "getting
-  heavy" from 50, "close to the limit" from 100, and a note over 150 MB can't be saved. (Photos
+  its photos and audio, against a limit of 1 GB per note. Comfortable up to 50 MB, "getting
+  heavy" from 50, "close to the limit" from 100, and a note over 1 GB can't be saved. (Photos
   and audio are separate files in the bucket, but they are held in memory while the note is open,
   which is why there is a ceiling.) A locked note's written part is about a third bigger than its
   contents, because encrypted data is stored as text, and the meter accounts for that.

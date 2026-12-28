@@ -299,7 +299,7 @@
 
   function onKey(e) {
     if (!el || el.classList.contains('hidden') || !S) return;
-    const confirmOpen = !$('overlay-confirm').classList.contains('hidden');
+    const _cOv = $('overlay-confirm'); const confirmOpen = !!(_cOv && !_cOv.classList.contains('hidden'));
     if (confirmOpen) return; // "Remove this video?" is answered first
     if (e.key === 'Escape') {
       e.preventDefault(); e.stopPropagation();
