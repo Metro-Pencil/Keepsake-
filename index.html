@@ -3008,6 +3008,115 @@
       animation-duration: 2.2s;
     }
   }
+
+/* Immutable note creation timestamp */
+.editor-created-stamp {
+  font-size: 12px;
+  color: var(--ink-muted, #6f6c62);
+  margin: -4px 0 12px;
+  letter-spacing: 0.01em;
+  user-select: none;
+}
+.editor-created-stamp:empty { display: none; }
+
+/* In-note date section header (<ks-date data-date="YYYY-MM-DD">) */
+ks-date.ks-date-section {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 18px 0 10px;
+  font-family: Inter, system-ui, sans-serif;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--brand, #21423A);
+  user-select: none;
+  cursor: default;
+}
+ks-date.ks-date-section:first-child { margin-top: 4px; }
+ks-date.ks-date-section::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: rgba(33, 66, 58, 0.18);
+}
+
+/* In-note file & folder attachment card (<ks-file>) */
+ks-file.ks-file-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  margin: 8px 0;
+  border-radius: 12px;
+  background: rgba(33, 66, 58, 0.055);
+  border: 1px solid rgba(33, 66, 58, 0.14);
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.15s ease, border-color 0.15s ease;
+  max-width: 100%;
+}
+ks-file.ks-file-card:hover {
+  background: rgba(33, 66, 58, 0.1);
+  border-color: rgba(33, 66, 58, 0.28);
+}
+ks-file.ks-file-card.is-folder {
+  background: rgba(230, 184, 92, 0.14);
+  border-color: rgba(155, 110, 22, 0.28);
+}
+ks-file.ks-file-card.is-folder:hover {
+  background: rgba(230, 184, 92, 0.22);
+}
+.ks-fc-icon {
+  width: 40px;
+  height: 40px;
+  flex-shrink: 0;
+  border-radius: 8px;
+  background: rgba(255,255,255,0.75);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  color: var(--brand, #21423A);
+}
+.ks-fc-icon svg { width: 24px; height: 24px; }
+.ks-fc-thumb { width: 100%; height: 100%; object-fit: cover; }
+.ks-fc-info { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+.ks-fc-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink, #1f201b);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ks-fc-meta {
+  font-size: 12px;
+  color: var(--ink-muted, #6f6c62);
+}
+.ks-fc-remove {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: none;
+  background: transparent;
+  color: var(--ink-muted, #6f6c62);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.ks-fc-remove:hover { background: rgba(194, 65, 45, 0.14); color: #c2412d; }
+
+/* Attach sheet & Folder Browser modal */
+.attach-sheet { max-width: 380px; width: 92vw; }
+.attach-sheet-title { margin: 0 0 4px; font-size: 18px; }
+.attach-sheet-sub { margin: 0 0 14px; font-size: 13px; color: var(--ink-muted, #6f6c62); }
+.attach-sheet-actions { display: flex; flex-direction: column; gap: 8px; }
+.fb-card { max-width: 720px; width: 94vw; max-height: 86vh; display: flex; flex-direction: column; overflow: hidden; }
+.fb-toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.fb-grid { overflow-y: auto; flex: 1; max-height: 55vh; }
 </style>
 </head>
 <body>
@@ -3017,7 +3126,7 @@
   <div class="top-inner">
     <div class="brand">
       <h1 class="brand-mark">Keepsake</h1>
-      <span class="version-badge" id="version-badge">v1.16.7</span>
+      <span class="version-badge" id="version-badge">v1.18.0</span>
       <span class="sync-status hidden" id="sync-status" role="status" aria-live="polite"></span>
       <button class="storage-pill" id="storage-pill" type="button" data-zone="heavy" hidden>
         <span class="storage-pill-icon" id="storage-pill-icon" aria-hidden="true"></span>
@@ -3027,7 +3136,6 @@
     <div class="tabbar" role="tablist" aria-label="Note views">
       <button type="button" role="tab" id="tab-notes" aria-selected="true" aria-controls="grid-notes" tabindex="0">Notes</button>
       <button type="button" role="tab" id="tab-locked" aria-selected="false" aria-controls="grid-locked" tabindex="-1">Locked</button>
-      <button type="button" role="tab" id="tab-files" aria-selected="false" aria-controls="panel-files" tabindex="-1">Files</button>
     </div>
     <button class="icon-btn" id="btn-settings" title="Settings" aria-label="Settings">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.6V21a2 2 0 1 1-4 0v-.2a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.6-1H3a2 2 0 1 1 0-4h.2a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.6V3a2 2 0 1 1 4 0v.2a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.6 1H21a2 2 0 1 1 0 4h-.2a1.7 1.7 0 0 0-1.5 1z"/></svg>
@@ -3084,22 +3192,6 @@
 
   <section class="grid" id="grid-notes" role="tabpanel" aria-labelledby="tab-notes"></section>
   <section class="grid hidden" id="grid-locked" role="tabpanel" aria-labelledby="tab-locked"></section>
-  <section class="files-panel hidden" id="panel-files" role="tabpanel" aria-labelledby="tab-files">
-    <div class="files-toolbar">
-      <button type="button" class="btn btn-primary" id="btn-files-upload">+ Upload files</button>
-      <button type="button" class="btn btn-ghost" id="btn-files-upload-folder">+ Upload folder</button>
-      <button type="button" class="btn btn-ghost" id="btn-files-new-folder">New folder</button>
-      <button type="button" class="btn btn-ghost" id="btn-files-refresh" title="Refresh files">Refresh</button>
-      <input type="file" id="files-pick-files" multiple hidden>
-      <input type="file" id="files-pick-folder" webkitdirectory directory multiple hidden>
-    </div>
-    <div class="files-upload-bar hidden" id="files-upload-bar" role="status" aria-live="polite">
-      <div class="files-upload-label" id="files-upload-label"></div>
-      <div class="files-upload-track"><div class="files-upload-fill" id="files-upload-fill"></div></div>
-    </div>
-    <nav class="files-breadcrumbs" id="files-breadcrumbs" aria-label="Folder path"></nav>
-    <div class="files-grid" id="files-grid"></div>
-  </section>
 </main>
 
 <!-- Editor: full-screen, not a cramped popup -->
@@ -3130,6 +3222,7 @@
   <div class="editor-scroll">
     <div class="editor-sheet" id="editor-sheet">
       <input type="text" class="title-input" id="editor-title" placeholder="Title" aria-label="Title">
+      <div class="editor-created-stamp" id="editor-created-stamp" aria-label="Note created date"></div>
       <div id="editor-body" class="rich-body" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Note" data-placeholder="What's on your mind…"></div>
       <canvas class="ink-layer" id="ink-canvas" aria-hidden="true"></canvas>
       <canvas class="ink-layer ink-live" id="ink-live" aria-hidden="true"></canvas>
@@ -3201,6 +3294,11 @@
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="6" width="13" height="12" rx="2.5"/><path d="M16 10.5l5-3v9l-5-3z"/></svg>
     </button>
     <input type="file" id="input-video" accept="video/*,.mp4,.m4v,.mov,.webm,.mkv,.avi,.3gp" multiple class="visually-hidden" tabindex="-1">
+    <button class="icon-btn" id="btn-add-file" title="Add files or folder" aria-label="Add files or folder" aria-haspopup="dialog">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+    </button>
+    <input type="file" id="input-note-files" multiple class="visually-hidden" tabindex="-1">
+    <input type="file" id="input-note-folder" webkitdirectory directory multiple class="visually-hidden" tabindex="-1">
     <button class="icon-btn" id="btn-draw" title="Draw on this note" aria-label="Draw on this note" aria-pressed="false">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17c3-7 5-7 6-3s3 4 5-1 4-5 7-2"/></svg>
     </button>
@@ -3727,6 +3825,44 @@
 <script src="devices.js"></script>
 <script src="offline.js"></script>
 <!-- File viewer modal (Files tab: inline Image / Video / Audio / Text / Download) -->
+<!-- Inline attach files/folder menu -->
+<div class="overlay hidden" id="attach-file-menu" role="dialog" aria-modal="true" aria-label="Attach files or folder">
+  <div class="modal attach-sheet">
+    <h3 class="attach-sheet-title">Add to this note</h3>
+    <p class="attach-sheet-sub">Saves under today's date section (any file type, up to 2 GB/file).</p>
+    <div class="attach-sheet-actions">
+      <button type="button" class="btn btn-primary" id="btn-pick-note-files">Upload files (ZIP, PDF, APK, media…)</button>
+      <button type="button" class="btn btn-ghost" id="btn-pick-note-folder">Upload entire folder (keeps subfolders)</button>
+      <button type="button" class="btn btn-ghost" id="btn-cancel-attach-file">Cancel</button>
+    </div>
+  </div>
+</div>
+
+<!-- Folder Browser modal for in-note folder attachments -->
+<div class="overlay hidden" id="overlay-folder-browser" role="dialog" aria-modal="true" aria-label="Folder contents">
+  <div class="modal fb-card">
+    <div class="fv-head">
+      <div class="fv-title" id="folder-browser-title">Folder</div>
+      <div class="fv-head-actions">
+        <button type="button" class="btn btn-ghost" id="btn-folder-browser-close">Close</button>
+      </div>
+    </div>
+    <div class="fb-toolbar">
+      <button type="button" class="btn btn-primary" id="btn-fb-add-files">+ Add files</button>
+      <button type="button" class="btn btn-ghost" id="btn-fb-add-folder">+ Add folder</button>
+      <button type="button" class="btn btn-ghost" id="btn-fb-new-folder">New subfolder</button>
+      <input type="file" id="input-fb-files" multiple hidden>
+      <input type="file" id="input-fb-folder" webkitdirectory directory multiple hidden>
+    </div>
+    <div class="files-upload-bar hidden" id="files-folder-upload-bar" role="status" aria-live="polite">
+      <div class="files-upload-label" id="files-folder-upload-label"></div>
+      <div class="files-upload-track"><div class="files-upload-fill" id="files-folder-upload-fill"></div></div>
+    </div>
+    <nav class="files-breadcrumbs" id="folder-browser-breadcrumbs" aria-label="Folder path"></nav>
+    <div class="files-grid fb-grid" id="folder-browser-grid"></div>
+  </div>
+</div>
+
 <div class="overlay hidden" id="overlay-file-viewer">
   <div class="modal fv-modal" role="dialog" aria-modal="true" aria-labelledby="file-viewer-title">
     <div class="modal-head">

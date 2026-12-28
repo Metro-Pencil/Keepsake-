@@ -2584,20 +2584,12 @@ function switchView(view) {
   currentView = view;
   const tabNotes = document.getElementById('tab-notes');
   const tabLocked = document.getElementById('tab-locked');
-  const tabFiles = document.getElementById('tab-files');
   tabNotes.setAttribute('aria-selected', String(view === 'notes'));
   tabLocked.setAttribute('aria-selected', String(view === 'locked'));
-  if (tabFiles) tabFiles.setAttribute('aria-selected', String(view === 'files'));
   tabNotes.tabIndex = view === 'notes' ? 0 : -1;
   tabLocked.tabIndex = view === 'locked' ? 0 : -1;
-  if (tabFiles) tabFiles.tabIndex = view === 'files' ? 0 : -1;
   document.getElementById('grid-notes').classList.toggle('hidden', view !== 'notes');
   document.getElementById('grid-locked').classList.toggle('hidden', view !== 'locked');
-  const panelFiles = document.getElementById('panel-files');
-  if (panelFiles) panelFiles.classList.toggle('hidden', view !== 'files');
-  const composer = document.getElementById('btn-new-note');
-  if (composer) composer.classList.toggle('hidden', view === 'files');
-  if (view === 'files' && window.KSFiles) KSFiles.onShow();
 }
 
 /* ---------------------------------------------------------------------
@@ -3758,6 +3750,129 @@ function setExistingNoteButtons(exists) {
 
 // Fills every editor field from a stored content object. Old notes only
 // have plain `body` text; newer ones also carry `html` and `drawing`.
+/* ---------------------------------------------------------------------
+ * In-note date separation system & inline file/folder attachments
+ * ------------------------------------------------------------------- */
+
+const KS_DATE_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function ksLocalDateKey(ts) {
+  const d = new Date(Number.isFinite(ts) ? ts : Date.now());
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function ksFormatDateHeader(dateKey) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateKey || ''));
+  if (!m) return String(dateKey || '');
+  const monthIdx = Math.max(0, Math.min(11, parseInt(m[2], 10) - 1));
+  return `${parseInt(m[3], 10)} ${KS_DATE_MONTHS[monthIdx]} ${m[1]}`;
+}
+
+function ksFormatCreatedStamp(ts) {
+  const d = new Date(Number.isFinite(ts) ? ts : Date.now());
+  const datePart = `${d.getDate()} ${KS_DATE_MONTHS[d.getMonth()]} ${d.getFullYear()}`;
+  let hrs = d.getHours();
+  const ampm = hrs >= 12 ? 'PM' : 'AM';
+  hrs = hrs % 12 || 12;
+  const mins = String(d.getMinutes()).padStart(2, '0');
+  return `Created ${datePart}, ${hrs}:${mins} ${ampm}`;
+}
+
+function ksCreateDateHeaderEl(dateKey) {
+  const el = document.createElement('ks-date');
+  el.setAttribute('data-date', dateKey);
+  el.setAttribute('contenteditable', 'false');
+  el.className = 'ks-date-section';
+  el.textContent = ksFormatDateHeader(dateKey);
+  return el;
+}
+
+function ksHydrateDateHeaders(bodyEl) {
+  if (!bodyEl) return;
+  bodyEl.querySelectorAll('ks-date').forEach((el) => {
+    const dk = el.getAttribute('data-date') || '';
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dk)) { el.remove(); return; }
+    el.setAttribute('contenteditable', 'false');
+    el.className = 'ks-date-section';
+    el.textContent = ksFormatDateHeader(dk);
+  });
+}
+
+function ksEnsureDateSectionsOnOpen(bodyEl, createdAt, isExisting) {
+  if (!bodyEl) return;
+  const todayKey = ksLocalDateKey(Date.now());
+  const createdKey = ksLocalDateKey(createdAt);
+  const existingHeaders = bodyEl.querySelectorAll('ks-date');
+
+  // Legacy note with content but no date headers yet: anchor existing content under its original createdAt date
+  if (existingHeaders.length === 0) {
+    const hasContent = bodyEl.textContent.trim().length > 0 || bodyEl.querySelector('ks-photo, ks-audio, ks-video, ks-file');
+    const firstKey = (isExisting && hasContent) ? createdKey : todayKey;
+    bodyEl.insertBefore(ksCreateDateHeaderEl(firstKey), bodyEl.firstChild);
+  }
+
+  // If today's date section doesn't exist yet, append it at the bottom (never move/alter older sections!)
+  const hasToday = Array.from(bodyEl.querySelectorAll('ks-date')).some((el) => el.getAttribute('data-date') === todayKey);
+  if (!hasToday) {
+    bodyEl.appendChild(ksCreateDateHeaderEl(todayKey));
+    const blank = document.createElement('div');
+    blank.innerHTML = '<br>';
+    bodyEl.appendChild(blank);
+  }
+  ksHydrateDateHeaders(bodyEl);
+}
+
+function ksInsertUnderTodaySection(node) {
+  const bodyEl = document.getElementById('editor-body');
+  if (!bodyEl || !node) return;
+  const todayKey = ksLocalDateKey(Date.now());
+  let todayHeader = Array.from(bodyEl.querySelectorAll('ks-date')).find((el) => el.getAttribute('data-date') === todayKey);
+  if (!todayHeader) {
+    todayHeader = ksCreateDateHeaderEl(todayKey);
+    bodyEl.appendChild(todayHeader);
+  }
+  // Insert after todayHeader and any content already in today's section (before any later section header)
+  let anchor = todayHeader.nextSibling;
+  while (anchor && !(anchor.nodeType === 1 && anchor.tagName === 'KS-DATE')) {
+    anchor = anchor.nextSibling;
+  }
+  if (anchor) bodyEl.insertBefore(node, anchor);
+  else bodyEl.appendChild(node);
+  const after = document.createElement('div');
+  after.innerHTML = '<br>';
+  if (node.nextSibling) bodyEl.insertBefore(after, node.nextSibling);
+  else bodyEl.appendChild(after);
+}
+
+function ksStripEmptyTrailingDateSection(html) {
+  const doc = new DOMParser().parseFromString('<!doctype html><body>' + String(html || ''), 'text/html');
+  const headers = Array.from(doc.body.querySelectorAll('ks-date'));
+  if (headers.length > 1) {
+    const last = headers[headers.length - 1];
+    let hasStuff = false;
+    let cur = last.nextSibling;
+    const toRemove = [];
+    while (cur) {
+      toRemove.push(cur);
+      if (cur.nodeType === 3 && cur.nodeValue.trim().length > 0) hasStuff = true;
+      if (cur.nodeType === 1) {
+        if (cur.textContent.trim().length > 0 || cur.querySelector('ks-photo, ks-audio, ks-video, ks-file') || /^KS-(PHOTO|AUDIO|VIDEO|FILE)$/.test(cur.tagName)) {
+          hasStuff = true;
+        }
+      }
+      cur = cur.nextSibling;
+    }
+    if (!hasStuff) {
+      toRemove.forEach((n) => n.remove());
+      last.remove();
+    }
+  }
+  return doc.body.innerHTML;
+}
+
 function setEditorContent(content) {
   document.getElementById('editor-title').value = content.title || '';
   clearAudioUrls();
@@ -3805,6 +3920,10 @@ function setEditorContent(content) {
     bodyEl.appendChild(wrap);
   }
   hydratePhotos(bodyEl);
+  ksHydrateDateHeaders(bodyEl);
+  if (window.KSFiles && typeof KSFiles.hydrateInNote === 'function') {
+    KSFiles.hydrateInNote(bodyEl, editingNoteId);
+  }
   ensureTrailingEditableLine(bodyEl);
   inkLoad(content.drawing);
   updateSizeMeter();
@@ -3831,8 +3950,13 @@ function openEditorWithContent(meta, content, opts) {
   stopAutosaveTimers();
 
   document.getElementById('editor-heading').textContent = isExisting ? 'Edit note' : 'New note';
+  const createdStampEl = document.getElementById('editor-created-stamp');
+  if (createdStampEl) createdStampEl.textContent = ksFormatCreatedStamp(editingCreatedAt);
   setDrawMode(false);
-  runAllowingMediaRemoval(() => setEditorContent(content));
+  runAllowingMediaRemoval(() => {
+    setEditorContent(content);
+    ksEnsureDateSectionsOnOpen(document.getElementById('editor-body'), editingCreatedAt, isExisting);
+  });
   if (isExisting && meta.lockType && meta.lockType !== 'none') setLockedTitle(meta.id, String(content.title || ''));
   setExistingNoteButtons(noteExistsOnServer);
 
@@ -3947,7 +4071,7 @@ function resolveLockForSnapshot() {
 }
 
 function captureSnapshot() {
-  const html = sanitizeHTML(document.getElementById('editor-body').innerHTML);
+  const html = sanitizeHTML(ksStripEmptyTrailingDateSection(document.getElementById('editor-body').innerHTML));
   const imageIds = photoIdsInBody();
   return {
     title: document.getElementById('editor-title').value.trim(),
@@ -3988,7 +4112,7 @@ function snapshotVideos(html) {
 
 // Same, for the local-draft safety net.
 function saveDraftNow(noteId) {
-  const html = sanitizeHTML(document.getElementById('editor-body').innerHTML);
+  const html = sanitizeHTML(ksStripEmptyTrailingDateSection(document.getElementById('editor-body').innerHTML));
   const imageIds = photoIdsInBody();
   saveLocalDraft(noteId, document.getElementById('editor-title').value, htmlToText(html),
     imageIds.map((id) => editorPhotos[id]), imageIds, html, inkGetData(), snapshotAudio(html), snapshotVideos(html),
@@ -4928,7 +5052,7 @@ function openSettings() {
   document.getElementById('settings-b2-appkey').value = c.appKey();
   setB2Status('', '');
   fillClockLine();
-  document.getElementById('settings-version').textContent = window.KEEPSAKE_VERSION || '1.15.1';
+  document.getElementById('settings-version').textContent = window.KEEPSAKE_VERSION || '1.18.0';
   fillQualitySettings();
   show('overlay-settings');
   renderStorageSection();
@@ -5128,14 +5252,12 @@ function wireStaticEvents() {
 
   const tabNotes = document.getElementById('tab-notes');
   const tabLocked = document.getElementById('tab-locked');
-  const tabFiles = document.getElementById('tab-files');
   tabNotes.addEventListener('click', () => switchView('notes'));
   tabLocked.addEventListener('click', () => switchView('locked'));
-  if (tabFiles) tabFiles.addEventListener('click', () => switchView('files'));
   const tabbar = tabNotes.parentElement;
   if (tabbar) {
     tabbar.addEventListener('keydown', (e) => {
-      const tabs = [tabNotes, tabLocked, tabFiles].filter((t) => t && !t.hidden);
+      const tabs = [tabNotes, tabLocked].filter((t) => t && !t.hidden);
       if (tabs.length < 2) return;
       const idx = tabs.indexOf(document.activeElement);
       if (idx < 0) return;
@@ -5146,7 +5268,7 @@ function wireStaticEvents() {
       else if (e.key === 'End') next = tabs[tabs.length - 1];
       if (next) {
         e.preventDefault();
-        switchView(next.id === 'tab-locked' ? 'locked' : (next.id === 'tab-files' ? 'files' : 'notes'));
+        switchView(next.id === 'tab-locked' ? 'locked' : 'notes');
         next.focus();
       }
     });
@@ -5376,6 +5498,23 @@ function sanitizeHTML(html) {
         if (PHOTO_ID_RE.test(photoId)) out += '<ks-photo data-id="' + photoId + '"></ks-photo>';
         return;
       }
+      if (tag === 'KS-DATE') { // immutable date section divider inside a note
+        const dk = child.getAttribute('data-date') || '';
+        if (/^\d{4}-\d{2}-\d{2}$/.test(dk)) out += '<ks-date data-date="' + dk + '"></ks-date>';
+        return;
+      }
+      if (tag === 'KS-FILE') { // inline file or folder attachment card inside a note
+        const fid = child.getAttribute('data-id') || '';
+        if (/^[a-f0-9]{16,32}$/.test(fid)) {
+          const ftype = child.getAttribute('data-type') === 'folder' ? 'folder' : 'file';
+          const fname = escapeHTML(child.getAttribute('data-name') || '');
+          const fsize = Math.max(0, Number(child.getAttribute('data-size') || 0) || 0);
+          const fcount = Math.max(0, Number(child.getAttribute('data-count') || 0) || 0);
+          const fmime = escapeHTML(child.getAttribute('data-mime') || '');
+          out += '<ks-file data-id="' + fid + '" data-type="' + ftype + '" data-name="' + fname + '" data-size="' + fsize + '" data-count="' + fcount + '" data-mime="' + fmime + '"></ks-file>';
+        }
+        return;
+      }
       if (RICH_DROP_TAGS.has(tag)) return;
       if (tag === 'BR') { out += '<br>'; return; }
       const inner = walk(child);
@@ -5408,6 +5547,17 @@ function htmlToText(html) {
       if (child.nodeType !== 1) return;
       const tag = child.tagName.toUpperCase();
       if (tag === 'KS-PHOTO') return; // photos have no text form
+      if (tag === 'KS-DATE') {
+        flush();
+        lines.push(ksFormatDateHeader(child.getAttribute('data-date') || ''));
+        return;
+      }
+      if (tag === 'KS-FILE') {
+        flush();
+        const isFld = child.getAttribute('data-type') === 'folder';
+        lines.push((isFld ? '\u{1F4C1} ' : '\u{1F4CE} ') + (child.getAttribute('data-name') || (isFld ? 'Folder' : 'File')));
+        return;
+      }
       if (tag === 'KS-VIDEO') { // a marker in previews and plain-text readers
         const clip = editorVideos[child.getAttribute('data-id')];
         if (cur && !/\s$/.test(cur)) cur += ' ';
@@ -8101,7 +8251,7 @@ function init() {
   setupRichText();
   setupMedia();
   setupInk();
-  document.getElementById('version-badge').textContent = 'v' + (window.KEEPSAKE_VERSION || '1.15.5');
+  document.getElementById('version-badge').textContent = 'v' + (window.KEEPSAKE_VERSION || '1.18.0');
 
   // Connectivity: react the moment the browser notices, and keep retrying
   // on a timer since navigator.onLine can't see a connection that's up but
@@ -8195,8 +8345,30 @@ function init() {
     bootLoad();
   }
 
-  if ('serviceWorker' in navigator) {
+  if ('serviceWorker' in navigator && !(window.KSNative && window.KSNative.isNative)) {
     navigator.serviceWorker.register('sw.js').catch(() => { /* offline shell is a nice-to-have */ });
+  }
+  if (window.KSFiles && typeof KSFiles.init === 'function') {
+    KSFiles.init({
+      getCurrentNoteId: () => editingNoteId,
+      onInsertIntoNote: (rec, stats) => {
+        const card = document.createElement('ks-file');
+        card.setAttribute('data-id', rec.id);
+        card.setAttribute('data-type', rec.type || 'file');
+        card.setAttribute('data-name', rec.name || '');
+        card.setAttribute('data-size', String(rec.size || (stats && stats.bytes) || 0));
+        card.setAttribute('data-count', String((stats && stats.totalItems) || 0));
+        card.setAttribute('data-mime', rec.mime || '');
+        ksInsertUnderTodaySection(card);
+        KSFiles.hydrateInNote(document.getElementById('editor-body'), editingNoteId);
+        scheduleAutosave();
+        updateSizeMeter();
+      },
+      onDeleteFromNote: () => {
+        scheduleAutosave();
+        updateSizeMeter();
+      },
+    });
   }
   setupVersionChecker();
   setupDuplicateFinder();
