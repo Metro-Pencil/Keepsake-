@@ -3347,7 +3347,7 @@ function openVideo(id) {
     sub: videoSub(v),
     poster: v.poster,
     dur: v.dur,
-    getSource: (onProgress, isCancelled) => KSVideo.open(noteId, v, { onProgress, isCancelled }),
+    getSource: (onProgress, isCancelled) => KSVideo.open(noteId, v, { onProgress, isCancelled, stream: true }),
     onDownload: () => downloadVideo(id),
     onDetails: () => { closeVideoPlayer(); openVideoDetails(id); },
     onCompress: KSVideo.canCompress() && v.dur > 0 && v.w > 0 && KSVideo.estimate({ ok: true, dur: v.dur, w: v.w, h: v.h }, KSVideo.storedBytes(v), KSVideo.PRESETS[Config.videoQuality()]).shrinks

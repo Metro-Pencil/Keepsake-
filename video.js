@@ -17,8 +17,9 @@
   'use strict';
 
   const CHUNK_BYTES = 4 * 1024 * 1024;
+  const INGEST_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MB chunks for fast progressive first-frame playback
   const MAX_VIDEO_BYTES = 2 * 1024 * 1024 * 1024;
-  const MAX_PARTS = 1024;
+  const MAX_PARTS = 2048;
   const VIDEO_ID_RE = /^v[a-z0-9]{6,31}$/;
   const BASE_RE = /^[a-f0-9]{32}$/;
   const MB = 1024 * 1024;
@@ -474,12 +475,12 @@
     await ensureRoom(size);
     const base = st.randomName();
     root.KSMedia.hold(base);
-    const count = Math.ceil(size / CHUNK_BYTES);
+    const count = Math.ceil(size / INGEST_CHUNK_BYTES);
     const parts = [];
     try {
       for (let i = 0; i < count; i++) {
         if (o.shouldStop && o.shouldStop()) throw Object.assign(new Error('Cancelled'), { cancelled: true });
-        const slice = source.slice(i * CHUNK_BYTES, Math.min(size, (i + 1) * CHUNK_BYTES));
+        const slice = source.slice(i * INGEST_CHUNK_BYTES, Math.min(size, (i + 1) * INGEST_CHUNK_BYTES));
         const plain = new Uint8Array(await st.blobBytes(slice));
         let stored = plain; let iv = null;
         if (o.enc) { const e = await st.encryptBytes(o.enc.key, plain); stored = e.bytes; iv = e.iv; }
@@ -495,7 +496,7 @@
     }
     return {
       base, name: String(meta.name || '').slice(0, 120), t: /^video\//i.test(meta.type || '') ? meta.type.toLowerCase().split(';')[0] : 'video/mp4',
-      dur: meta.dur || 0, w: meta.w || 0, h: meta.h || 0, size, cs: CHUNK_BYTES, parts, enc: !!o.enc,
+      dur: meta.dur || 0, w: meta.w || 0, h: meta.h || 0, size, cs: INGEST_CHUNK_BYTES, parts, enc: !!o.enc,
       mode: meta.mode === 'compressed' ? 'compressed' : 'original', poster: meta.poster || '',
     };
   }
@@ -653,6 +654,38 @@
       }
       return blob;
     }
+
+    // Progressive WhatsApp-style streaming via Service Worker Range requests when requested for playback.
+    if (o.stream && total > 1 && root.KSStream && root.KSStream.canStream()) {
+      const chunks = [];
+      let offset = 0;
+      for (let i = 0; i < total; i++) {
+        const plainLen = v.enc ? Math.max(0, v.parts[i].n - 16) : v.parts[i].n;
+        chunks.push({ offset, len: plainLen });
+        offset += plainLen;
+      }
+      if (offset > 0) {
+        const stream = await root.KSStream.createChunkStream({
+          totalSize: offset,
+          mime: v.t || 'video/mp4',
+          chunks,
+          loadChunk: async (idx) => {
+            const b = await loadPart(idx);
+            return new Uint8Array(await st.blobBytes(b));
+          },
+          onClose: () => {
+            if (cancelPoll) { clearInterval(cancelPoll); cancelPoll = 0; }
+            if (o.signal && o.signal.removeEventListener) o.signal.removeEventListener('abort', abortNow);
+            abortNow();
+          },
+        });
+        if (stream) {
+          if (o.onProgress) o.onProgress(total, total, totalBytes, totalBytes);
+          return { url: stream.url, blob: null, streaming: true, revoke: stream.revoke };
+        }
+      }
+    }
+
     async function worker() {
       while (!failure) {
         const i = next++;

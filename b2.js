@@ -1168,4 +1168,173 @@
     // handy for the tests
     _test: { signV4, signV4Query, validUnlockAt, uriEncode, metaFromBody, metaKey, contentKey, vaultKey },
   };
+  /* ------------------------------------------------- progressive video stream bridge */
+  // Registers a virtual same-origin URL (./ks-stream/<id>) with the Service Worker so <video>
+  // elements can issue native HTTP Range requests, playing the first chunk immediately and
+  // fetching/decrypting subsequent chunks on demand with background read-ahead prefetching.
+  root.KSStream = {
+    canStream() {
+      return !!(
+        root.navigator &&
+        root.navigator.serviceWorker &&
+        root.navigator.serviceWorker.controller &&
+        typeof root.MessageChannel === 'function'
+      );
+    },
+    async createChunkStream(opts) {
+      if (!this.canStream()) return null;
+      const { totalSize, mime, chunks, loadChunk, onClose } = opts || {};
+      if (!(totalSize > 0) || !Array.isArray(chunks) || !chunks.length || typeof loadChunk !== 'function') return null;
+
+      const ctrl = root.navigator.serviceWorker.controller;
+      const randBytes = root.crypto && root.crypto.getRandomValues
+        ? root.crypto.getRandomValues(new Uint8Array(12))
+        : Array.from({ length: 12 }, () => Math.floor(Math.random() * 256));
+      const streamId = 's' + Array.from(randBytes, (b) => b.toString(16).padStart(2, '0')).join('');
+      const channel = new root.MessageChannel();
+      const port = channel.port1;
+
+      const MAX_LRU = 6;
+      const lru = new Map();
+      const inFlight = new Map();
+      const ac = typeof root.AbortController === 'function' ? new root.AbortController() : null;
+      let closed = false;
+
+      const getChunk = (idx) => {
+        if (closed) {
+          const e = new Error('Stream closed'); e.name = 'AbortError';
+          return Promise.reject(e);
+        }
+        if (lru.has(idx)) {
+          const cached = lru.get(idx);
+          lru.delete(idx);
+          lru.set(idx, cached);
+          return Promise.resolve(cached);
+        }
+        if (inFlight.has(idx)) return inFlight.get(idx);
+        const p = Promise.resolve().then(() => loadChunk(idx, ac ? ac.signal : undefined)).then((bytes) => {
+          const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+          if (!closed) {
+            lru.set(idx, u8);
+            while (lru.size > MAX_LRU) {
+              const oldest = lru.keys().next().value;
+              lru.delete(oldest);
+            }
+          }
+          return u8;
+        }).finally(() => {
+          inFlight.delete(idx);
+        });
+        inFlight.set(idx, p);
+        return p;
+      };
+
+      const prefetchAhead = (lastIdx) => {
+        if (closed) return;
+        const avgLen = totalSize / chunks.length;
+        const aheadCount = avgLen <= 4 * 1024 * 1024 ? 2 : 1;
+        for (let k = 1; k <= aheadCount; k++) {
+          const nextIdx = lastIdx + k;
+          if (nextIdx < chunks.length && !lru.has(nextIdx) && !inFlight.has(nextIdx)) {
+            getChunk(nextIdx).catch(() => {});
+          }
+        }
+      };
+
+      const findChunksForRange = (start, end) => {
+        const hits = [];
+        for (let i = 0; i < chunks.length; i++) {
+          const c = chunks[i];
+          const cEnd = c.offset + c.len - 1;
+          if (cEnd < start) continue;
+          if (c.offset > end) break;
+          hits.push(i);
+        }
+        return hits;
+      };
+
+      // Wait briefly for SW to ACK registration (ensures updated sw.js is active)
+      const acked = await new Promise((resolve) => {
+        let done = false;
+        const t = setTimeout(() => { if (!done) { done = true; resolve(false); } }, 800);
+        port.onmessage = (ev) => {
+          const msg = ev.data;
+          if (msg && msg.type === 'ack' && !done) {
+            done = true;
+            clearTimeout(t);
+            resolve(true);
+          }
+        };
+        try {
+          ctrl.postMessage({
+            type: 'KS_STREAM_REGISTER',
+            id: streamId,
+            size: totalSize,
+            mime: mime || 'video/mp4',
+          }, [channel.port2]);
+        } catch (e) {
+          if (!done) { done = true; clearTimeout(t); resolve(false); }
+        }
+      });
+
+      if (!acked) {
+        try { port.close(); } catch {}
+        return null;
+      }
+
+      port.onmessage = async (ev) => {
+        const msg = ev.data;
+        if (!msg || typeof msg !== 'object') return;
+        if (msg.type === 'abort') return;
+        if (msg.type !== 'range') return;
+        const { reqId, start, end } = msg;
+        try {
+          const idxs = findChunksForRange(start, end);
+          if (!idxs.length) throw new Error('Requested byte range out of bounds');
+          const loaded = await Promise.all(idxs.map((i) => getChunk(i)));
+          prefetchAhead(idxs[idxs.length - 1]);
+          const outLen = end - start + 1;
+          const out = new Uint8Array(outLen);
+          let writePos = 0;
+          for (let j = 0; j < idxs.length; j++) {
+            const c = chunks[idxs[j]];
+            const data = loaded[j];
+            const sliceStart = Math.max(0, start - c.offset);
+            const sliceEnd = Math.min(data.byteLength, end - c.offset + 1);
+            if (sliceEnd > sliceStart) {
+              out.set(data.subarray(sliceStart, sliceEnd), writePos);
+              writePos += (sliceEnd - sliceStart);
+            }
+          }
+          const finalBuf = writePos === outLen ? out.buffer : out.slice(0, writePos).buffer;
+          port.postMessage({ reqId, buf: finalBuf }, [finalBuf]);
+        } catch (e) {
+          try { port.postMessage({ reqId, error: (e && e.message) || 'Stream read failed' }); } catch {}
+        }
+      };
+
+      // Warm up chunk 0 immediately so it's already downloading as <video> initializes
+      getChunk(0).catch(() => {});
+
+      const revoke = () => {
+        if (closed) return;
+        closed = true;
+        if (ac && !ac.signal.aborted) { try { ac.abort(); } catch {} }
+        lru.clear();
+        inFlight.clear();
+        try {
+          if (root.navigator && root.navigator.serviceWorker && root.navigator.serviceWorker.controller) {
+            root.navigator.serviceWorker.controller.postMessage({ type: 'KS_STREAM_UNREGISTER', id: streamId });
+          }
+        } catch {}
+        try { port.close(); } catch {}
+        if (typeof onClose === 'function') { try { onClose(); } catch {} }
+      };
+
+      return {
+        url: './ks-stream/' + streamId,
+        revoke,
+      };
+    },
+  };
 })(typeof window !== 'undefined' ? window : globalThis);

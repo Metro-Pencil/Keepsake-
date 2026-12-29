@@ -24,6 +24,7 @@
   const INFO_STORE = 'info';
 
   const CHUNK_BYTES = 8 * 1024 * 1024;
+  const VIDEO_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MB chunks for instant progressive video playback
   const MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024;
   const FILE_CACHE_CAP = 180 * 1024 * 1024;
   const THUMB_CACHE_CAP = 40 * 1024 * 1024;
@@ -57,6 +58,7 @@
   let viewerBlobUrl = null;
   let viewerCurrentFile = null;
   let viewerAbortCtrl = null;
+  let viewerStreamRevoke = null;
   let browserRootFolderId = null;
   let browserCurrentFolderId = null;
   let browserNoteId = null;
@@ -930,7 +932,8 @@
     const mime = guessMime(file.name, file.type);
     const kind = kindOf(mime, file.name);
     const totalBytes = Math.max(1, file.size);
-    const partCount = Math.max(1, Math.ceil(file.size / CHUNK_BYTES));
+    const chunkBytes = kind === 'video' ? VIDEO_CHUNK_BYTES : CHUNK_BYTES;
+    const partCount = Math.max(1, Math.ceil(file.size / chunkBytes));
     const parts = new Array(partCount);
     const partLoaded = new Float64Array(partCount);
     const uploadedKeys = [];
@@ -963,8 +966,8 @@
           }
           const p = nextPart++;
           if (p >= partCount) return;
-          const start = p * CHUNK_BYTES;
-          const end = Math.min(file.size, start + CHUNK_BYTES);
+          const start = p * chunkBytes;
+          const end = Math.min(file.size, start + chunkBytes);
           const slice = await file.slice(start, end);
           const buf = await slice.arrayBuffer();
           if (signal && signal.aborted) {
@@ -1508,6 +1511,10 @@
   }
 
   function clearViewerBlob() {
+    if (viewerStreamRevoke) {
+      try { viewerStreamRevoke(); } catch (e) {}
+      viewerStreamRevoke = null;
+    }
     if (viewerBlobUrl) {
       try { URL.revokeObjectURL(viewerBlobUrl); } catch (e) {}
       viewerBlobUrl = null;
@@ -1635,16 +1642,93 @@
 
     if (kind === 'video') {
       const sig = viewerAbortCtrl ? viewerAbortCtrl.signal : undefined;
-      body.innerHTML = '<div class="fv-loading">Loading video…</div>';
       let posterUrl = '';
+      const bindPosterRevoke = (vEl) => {
+        if (!posterUrl || !vEl) return;
+        const revP = () => { try { URL.revokeObjectURL(posterUrl); } catch (_) {} posterUrl = ''; };
+        vEl.addEventListener('loadeddata', revP, { once: true });
+        vEl.addEventListener('error', revP, { once: true });
+      };
       if (rec.thumbKey) {
         downloadThumbBlob(rec).then((thBlob) => {
           if (!thBlob || !viewerCurrentFile || viewerCurrentFile.id !== rec.id) return;
           posterUrl = URL.createObjectURL(thBlob);
           const vidEl = body.querySelector('video.fv-video');
-          if (vidEl && !vidEl.poster) vidEl.poster = posterUrl;
+          if (vidEl && !vidEl.poster) {
+            vidEl.poster = posterUrl;
+            bindPosterRevoke(vidEl);
+          }
         }).catch(() => {});
       }
+
+      // 1. Instant playback if already cached locally
+      const isLockedRec = rec._encMode === 'note';
+      const cachedBlob = !isLockedRec ? await blobCacheGet('file:' + rec.id) : null;
+      if (cachedBlob && viewerCurrentFile && viewerCurrentFile.id === rec.id) {
+        viewerBlobUrl = URL.createObjectURL(cachedBlob);
+        const posterAttr = posterUrl ? ` poster="${posterUrl}"` : '';
+        body.innerHTML = `<video class="fv-video" controls autoplay playsinline${posterAttr} src="${viewerBlobUrl}"></video>`;
+        bindPosterRevoke(body.querySelector('video.fv-video'));
+        return;
+      }
+
+      // 2. WhatsApp-style progressive Range streaming via Service Worker (plays first chunk immediately,
+      //    downloads & decrypts remaining chunks on demand with read-ahead prefetching).
+      const parts = Array.isArray(rec.parts) ? rec.parts : [];
+      if (parts.length > 0 && b2Ready() && root.navigator.onLine && root.KSStream && root.KSStream.canStream()) {
+        try {
+          const B = root.KSB2;
+          const decKey = parts.some((p) => p && p.iv) ? await getDecryptKeyForRec(rec) : null;
+          const chunks = [];
+          let offset = 0;
+          for (const p of parts) {
+            const plainLen = (p && p.plainN > 0) ? p.plainN : (p && p.iv ? Math.max(0, (p.n || 0) - 16) : (p ? p.n || 0 : 0));
+            chunks.push({ offset, len: plainLen });
+            offset += plainLen;
+          }
+          if (offset > 0 && viewerCurrentFile && viewerCurrentFile.id === rec.id) {
+            const stream = await root.KSStream.createChunkStream({
+              totalSize: offset,
+              mime,
+              chunks,
+              loadChunk: async (idx, streamSig) => {
+                const p = parts[idx];
+                let bytes = await B.getBytes(p.key, { signal: streamSig || sig, timeoutMs: 120000 });
+                if (!bytes || (p.n > 0 && bytes.byteLength !== p.n)) throw new Error('Missing or truncated chunk for ' + rec.name);
+                if (p.h && typeof B.sha256Hex === 'function') {
+                  const gotHash = await B.sha256Hex(bytes);
+                  if (gotHash !== p.h) throw new Error('Integrity check failed for ' + rec.name);
+                }
+                if (p.iv && B.crypto) {
+                  bytes = await B.crypto.decryptBytes(p.iv, bytes, decKey);
+                }
+                return bytes;
+              },
+            });
+            if (stream) {
+              if (!viewerCurrentFile || viewerCurrentFile.id !== rec.id) {
+                stream.revoke();
+                if (posterUrl) { try { URL.revokeObjectURL(posterUrl); } catch (_) {} }
+                return;
+              }
+              viewerStreamRevoke = stream.revoke;
+              const posterAttr = posterUrl ? ` poster="${posterUrl}"` : '';
+              body.innerHTML = `<video class="fv-video" controls autoplay playsinline preload="auto"${posterAttr} src="${stream.url}"></video>`;
+              bindPosterRevoke(body.querySelector('video.fv-video'));
+              return;
+            }
+          }
+        } catch (streamErr) {
+          if (isAbortErr(streamErr) || (sig && sig.aborted)) {
+            if (posterUrl) { try { URL.revokeObjectURL(posterUrl); } catch (_) {} }
+            return;
+          }
+          // Fall through to full parallel download fallback
+        }
+      }
+
+      // 3. Fallback when Service Worker isn't controlling yet (e.g. first load before reload / private mode)
+      body.innerHTML = '<div class="fv-loading">Loading video…</div>';
       try {
         const blob = await downloadFileBlob(rec, (p) => {
           const ld = body.querySelector('.fv-loading');
@@ -1657,14 +1741,7 @@
         viewerBlobUrl = URL.createObjectURL(blob);
         const posterAttr = posterUrl ? ` poster="${posterUrl}"` : '';
         body.innerHTML = `<video class="fv-video" controls autoplay playsinline${posterAttr} src="${viewerBlobUrl}"></video>`;
-        if (posterUrl) {
-          const vEl = body.querySelector('video.fv-video');
-          if (vEl) {
-            const revP = () => { try { URL.revokeObjectURL(posterUrl); } catch (_) {} };
-            vEl.addEventListener('loadeddata', revP, { once: true });
-            vEl.addEventListener('error', revP, { once: true });
-          }
-        }
+        bindPosterRevoke(body.querySelector('video.fv-video'));
       } catch (e) {
         if (posterUrl) { try { URL.revokeObjectURL(posterUrl); } catch (_) {} }
         if (isAbortErr(e) || (sig && sig.aborted)) return;
