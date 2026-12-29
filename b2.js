@@ -1172,7 +1172,15 @@
   // Registers a virtual same-origin URL (./ks-stream/<id>) with the Service Worker so <video>
   // elements can issue native HTTP Range requests, playing the first chunk immediately and
   // fetching/decrypting subsequent chunks on demand with background read-ahead prefetching.
+  const activeStreamRevokers = new Set();
+
   root.KSStream = {
+    revokeAll() {
+      for (const fn of Array.from(activeStreamRevokers)) {
+        try { fn(); } catch {}
+      }
+      activeStreamRevokers.clear();
+    },
     canStream() {
       return !!(
         root.navigator &&
@@ -1183,8 +1191,9 @@
     },
     async createChunkStream(opts) {
       if (!this.canStream()) return null;
-      const { totalSize, mime, chunks, loadChunk, onClose } = opts || {};
+      const { totalSize, mime, chunks, loadChunk, onClose, keepOthers } = opts || {};
       if (!(totalSize > 0) || !Array.isArray(chunks) || !chunks.length || typeof loadChunk !== 'function') return null;
+      if (!keepOthers) this.revokeAll();
 
       const ctrl = root.navigator.serviceWorker.controller;
       const randBytes = root.crypto && root.crypto.getRandomValues
@@ -1319,6 +1328,7 @@
       const revoke = () => {
         if (closed) return;
         closed = true;
+        activeStreamRevokers.delete(revoke);
         if (ac && !ac.signal.aborted) { try { ac.abort(); } catch {} }
         lru.clear();
         inFlight.clear();
@@ -1331,6 +1341,7 @@
         if (typeof onClose === 'function') { try { onClose(); } catch {} }
       };
 
+      activeStreamRevokers.add(revoke);
       return {
         url: './ks-stream/' + streamId,
         revoke,

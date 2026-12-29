@@ -398,10 +398,10 @@
         v = doc().createElement('video');
         v.muted = true;
         v.playsInline = true;
-        v.preload = 'metadata';
-        timer = setTimeout(() => done(null), 8000);
+        v.preload = 'auto';
+        timer = setTimeout(() => done(null), 15000);
         v.onerror = () => done(null);
-        const capture = () => {
+        const captureNow = () => {
           if (settled) return;
           try {
             const w = v.videoWidth;
@@ -417,18 +417,29 @@
             done(null);
           }
         };
+        const waitFrame = () => {
+          if (settled) return;
+          const afterReady = () => {
+            if (settled) return;
+            if (typeof v.requestVideoFrameCallback === 'function') {
+              try { v.requestVideoFrameCallback(captureNow); } catch (e) { requestAnimationFrame(captureNow); }
+            } else if (typeof root.requestAnimationFrame === 'function') {
+              root.requestAnimationFrame(captureNow);
+            } else {
+              captureNow();
+            }
+          };
+          if (v.readyState >= 2) afterReady();
+          else v.onloadeddata = () => { v.onloadeddata = null; afterReady(); };
+        };
         v.onloadedmetadata = () => {
           const dur = Number.isFinite(v.duration) ? v.duration : 0;
-          seekTimer = setTimeout(capture, 2500);
-          v.onseeked = () => {
-            if (v.readyState >= 2) capture();
-            else v.onloadeddata = capture;
-          };
+          seekTimer = setTimeout(captureNow, 3000);
+          v.onseeked = waitFrame;
           try {
             v.currentTime = dur > 0.2 ? Math.min(1, dur * 0.1) : 0.01;
           } catch (e) {
-            if (v.readyState >= 2) capture();
-            else v.onloadeddata = capture;
+            waitFrame();
           }
         };
         v.src = url;
@@ -436,6 +447,61 @@
         done(null);
       }
     });
+  }
+
+  function paintVideoThumbOnTiles(fileId, blob) {
+    if (!fileId || !blob) return;
+    const sel = `.ks-fg-tile[data-file-id="${CSS.escape(fileId)}"]`;
+    doc().querySelectorAll(sel).forEach((tile) => {
+      let img = tile.querySelector('img');
+      if (!img) {
+        img = doc().createElement('img');
+        img.alt = tile.getAttribute('title') || '';
+        tile.prepend(img);
+      }
+      const u = URL.createObjectURL(blob);
+      const rev = () => { try { URL.revokeObjectURL(u); } catch (_) {} };
+      img.onload = () => { rev(); tile.classList.remove('is-loading', 'is-no-thumb', 'is-error'); };
+      img.onerror = rev;
+      img.src = u;
+    });
+  }
+
+  async function captureAndSaveVideoThumb(rec, videoEl) {
+    if (!rec || !videoEl || rec.thumbKey || rec._ksThumbCapturing) return;
+    const w = videoEl.videoWidth;
+    const h = videoEl.videoHeight;
+    if (!w || !h) return;
+    rec._ksThumbCapturing = true;
+    try {
+      const scale = Math.min(1, 360 / Math.max(w, h));
+      const canvas = doc().createElement('canvas');
+      canvas.width = Math.max(1, Math.round(w * scale));
+      canvas.height = Math.max(1, Math.round(h * scale));
+      canvas.getContext('2d').drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+      const thBlob = await new Promise((resolve) => canvas.toBlob((b) => resolve(b || null), 'image/jpeg', 0.68));
+      if (!thBlob || !thBlob.size) return;
+      const isLockedRec = rec._encMode === 'note';
+      if (!isLockedRec) await blobCachePut('thumb:' + rec.id, thBlob, 'thumb');
+      paintVideoThumbOnTiles(rec.id, thBlob);
+      if (b2Ready() && root.navigator.onLine) {
+        const B = root.KSB2;
+        const ctx = await getCryptoContext(rec.noteId, isLockedRec);
+        const thPlain = new Uint8Array(await thBlob.arrayBuffer());
+        const encTh = await B.crypto.encryptBytes(thPlain, ctx.key);
+        const thSha = await B.sha256Hex(encTh.bytes);
+        const tKey = thumbKeyFor(rec.id);
+        await B.putBytes(tKey, encTh.bytes, thSha);
+        rec.thumbKey = tKey;
+        rec.thumbIv = encTh.iv;
+        rec.updatedAt = Date.now();
+        await saveMetaToB2(rec);
+      }
+    } catch (e) {
+      // Best-effort background thumbnail backfill
+    } finally {
+      delete rec._ksThumbCapturing;
+    }
   }
 
   /* ------------------------------------------------------------ B2 I/O */
@@ -1521,14 +1587,27 @@
     }
   }
 
+  function stopViewerMediaElements(body) {
+    if (!body) return;
+    body.querySelectorAll('video, audio').forEach((m) => {
+      try { m.pause(); } catch (e) {}
+      try { m.removeAttribute('src'); } catch (e) {}
+      try { m.src = ''; } catch (e) {}
+      try { m.load(); } catch (e) {}
+    });
+  }
+
   function closeViewer(opts) {
     if (viewerAbortCtrl) {
       try { viewerAbortCtrl.abort(); } catch (e) {}
       viewerAbortCtrl = null;
     }
+    if (root.KSStream && typeof root.KSStream.revokeAll === 'function') {
+      root.KSStream.revokeAll();
+    }
     const body = el('file-viewer-body');
     if (body) {
-      body.querySelectorAll('video, audio').forEach((m) => { try { m.pause(); } catch (e) {} });
+      stopViewerMediaElements(body);
       body.innerHTML = '';
     }
     clearViewerBlob();
@@ -1548,6 +1627,11 @@
     if (!ov || !title || !body) return;
 
     if (viewerAbortCtrl) { try { viewerAbortCtrl.abort(); } catch (e) {} }
+    if (root.KSStream && typeof root.KSStream.revokeAll === 'function') {
+      root.KSStream.revokeAll();
+    }
+    stopViewerMediaElements(body);
+    body.innerHTML = '';
     viewerAbortCtrl = typeof AbortController === 'function' ? new AbortController() : null;
     clearViewerBlob();
     viewerCurrentFile = rec;
@@ -1644,7 +1728,22 @@
       const sig = viewerAbortCtrl ? viewerAbortCtrl.signal : undefined;
       let posterUrl = '';
       const bindPosterRevoke = (vEl) => {
-        if (!posterUrl || !vEl) return;
+        if (!vEl) return;
+        if (!rec.thumbKey) {
+          const grabThumb = () => {
+            const run = () => captureAndSaveVideoThumb(rec, vEl);
+            if (typeof vEl.requestVideoFrameCallback === 'function') {
+              try { vEl.requestVideoFrameCallback(run); } catch (_) { requestAnimationFrame(run); }
+            } else if (typeof root.requestAnimationFrame === 'function') {
+              root.requestAnimationFrame(run);
+            } else {
+              run();
+            }
+          };
+          if (vEl.readyState >= 2) grabThumb();
+          else vEl.addEventListener('loadeddata', grabThumb, { once: true });
+        }
+        if (!posterUrl) return;
         const revP = () => { try { URL.revokeObjectURL(posterUrl); } catch (_) {} posterUrl = ''; };
         vEl.addEventListener('loadeddata', revP, { once: true });
         vEl.addEventListener('error', revP, { once: true });
@@ -1901,7 +2000,7 @@
           const stateCls = hasThumb ? 'is-loading' : 'is-no-thumb';
           return (
             `<button type="button" class="photo-tile ${stateCls} ks-fg-tile ks-fg-video" data-file-id="${escapeHtml(r.id)}" data-kind="video" title="${escapeHtml(r.name)}" aria-label="Video: ${escapeHtml(r.name)}">` +
-              (hasThumb ? `<img alt="${escapeHtml(r.name)}">` : '') +
+              `<img alt="${escapeHtml(r.name)}">` +
               VIDEO_PLAY_ICON_SVG +
               `<span class="photo-size">${escapeHtml(fmtBytes(r.size))}</span>` +
             `</button>`
@@ -1942,14 +2041,9 @@
       if (!rec) { tile.classList.remove('is-loading'); continue; }
       const isVideo = tile.getAttribute('data-kind') === 'video' || kindOf(guessMime(rec.name, rec.mime), rec.name) === 'video';
       tile._ksThumbDone = true;
-      if (isVideo && !rec.thumbKey) {
-        tile.classList.remove('is-loading');
-        tile.classList.add('is-no-thumb');
-        continue;
-      }
       thumbInFlight++;
       const loader = isVideo
-        ? downloadThumbBlob(rec)
+        ? (rec.thumbKey ? downloadThumbBlob(rec) : (rec._encMode !== 'note' ? blobCacheGet('thumb:' + rec.id) : Promise.resolve(null)))
         : (rec.thumbKey ? downloadThumbBlob(rec).then((b) => b || downloadFileBlob(rec)) : downloadFileBlob(rec));
       loader.then((blob) => {
         if (!blob || !tile.isConnected) {
@@ -1963,7 +2057,7 @@
         if (!img) { tile.classList.remove('is-loading'); return; }
         const url = URL.createObjectURL(blob);
         const revokeUrl = () => { try { URL.revokeObjectURL(url); } catch (e) {} };
-        img.onload = () => { revokeUrl(); tile.classList.remove('is-loading'); };
+        img.onload = () => { revokeUrl(); tile.classList.remove('is-loading', 'is-no-thumb', 'is-error'); };
         img.onerror = () => {
           revokeUrl();
           tile.classList.remove('is-loading');

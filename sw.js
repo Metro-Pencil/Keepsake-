@@ -5,7 +5,7 @@
 // in Settings for a manual way out of that if a deploy forgets to.
 try { importScripts('./version.js'); } catch (e) {}
 const CACHE_PREFIX = 'keepsake-shell-';
-const SW_BUILD_TAG = 'v64-20261229125030';
+const SW_BUILD_TAG = 'v65-20261229130002';
 const CACHE_NAME = CACHE_PREFIX + (self.KEEPSAKE_VERSION ? self.KEEPSAKE_VERSION + '-' : '') + SW_BUILD_TAG;
 const DECODER_CACHE_PREFIX = 'keepsake-audio-codecs-';
 const DECODER_CACHE = DECODER_CACHE_PREFIX + 'v2';
