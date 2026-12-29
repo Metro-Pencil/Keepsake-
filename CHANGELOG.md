@@ -1,3 +1,9 @@
+## v1.19.10 — Fix Deployer CSP Eval Check
+- **Fixed One-Click Repo Deployer false JS syntax error**: `deploy.js` now detects when the strict Content-Security-Policy blocks `new Function()` string evaluation and skips the in-browser eval check cleanly instead of aborting the deploy.
+
+## v1.19.9 — Live Files & Folders Size in Note Size Meter & Modal
+- **Note size meter & modal now show attached files & folders**: `noteSizeBreakdown()` reads live `KSFiles` folder/file totals, the top Note size pill appends `(+XX MB)` when files or folders are attached, and the Note size modal displays a dedicated **Files & folders — not counted above** breakdown row that updates automatically after metadata syncs.
+
 ## v1.19.8 — Fix One-Click Repo Deployer CSP & Built-In Native Unzip
 - **Fixed deployer hang on "Loading JSZip & unzipping…"**: `index.html`'s Content-Security-Policy previously blocked `cdnjs.cloudflare.com` (preventing JSZip from loading) and omitted `https://api.github.com` from `connect-src`. Updated CSP to allow `https://api.github.com`, switched JSZip fallback to `cdn.jsdelivr.net` with a 12-second timeout, and added a zero-dependency native `DecompressionStream('deflate-raw')` ZIP extractor inside `deploy.js` so archives unzip instantly without any CDN.
 

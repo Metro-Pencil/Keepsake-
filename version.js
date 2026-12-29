@@ -1,1 +1,1 @@
-window.KEEPSAKE_VERSION = "1.19.8";
+window.KEEPSAKE_VERSION = "1.19.10";

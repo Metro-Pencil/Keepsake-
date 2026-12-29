@@ -394,6 +394,7 @@
         if (body && body.querySelector('ks-file')) {
           const nid = typeof getCurrentNoteIdCb === 'function' ? getCurrentNoteIdCb() : null;
           hydrateInNote(body, nid);
+          if (typeof root.updateSizeMeter === 'function') root.updateSizeMeter();
         }
         if (browserCurrentFolderId && el('overlay-folder-browser') && !el('overlay-folder-browser').classList.contains('hidden')) {
           renderFolderBrowser();

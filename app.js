@@ -391,16 +391,36 @@ function noteSizeBreakdown() {
   }
   let fileBytes = 0;
   let fileCount = 0;
+  let fileItemTotal = 0;
   const _bodyForFiles = document.getElementById('editor-body');
   if (_bodyForFiles) {
     _bodyForFiles.querySelectorAll('ks-file[data-id]').forEach((el) => {
       fileCount++;
-      const sz = Number(el.getAttribute('data-size') || 0);
+      const fid = el.getAttribute('data-id') || '';
+      const ftype = el.getAttribute('data-type') || 'file';
+      let sz = Number(el.getAttribute('data-size') || 0);
+      let cnt = ftype === 'folder' ? Number(el.getAttribute('data-count') || 0) : 1;
+      if (window.KSFiles && fid) {
+        const rec = typeof KSFiles.getItem === 'function' ? KSFiles.getItem(fid) : null;
+        if (rec) {
+          if (rec.type === 'folder' && typeof KSFiles.folderStats === 'function') {
+            const st = KSFiles.folderStats(fid);
+            if (st) {
+              sz = st.bytes || 0;
+              cnt = st.files || st.totalItems || 0;
+            }
+          } else if (typeof rec.size === 'number') {
+            sz = rec.size;
+            cnt = 1;
+          }
+        }
+      }
       if (Number.isFinite(sz) && sz > 0) fileBytes += sz;
+      if (Number.isFinite(cnt) && cnt > 0) fileItemTotal += cnt;
     });
   }
   const media = photos + audio;
-  return { text, photos, photoCount: photoIds.length, audio, clips, drawing, lockExtra, locked, content, media, total: content + media, videoBytes, videoCount: videoIds.length, fileBytes, fileCount };
+  return { text, photos, photoCount: photoIds.length, audio, clips, drawing, lockExtra, locked, content, media, total: content + media, videoBytes, videoCount: videoIds.length, fileBytes, fileCount, fileItemTotal };
 }
 
 // Fast, higher-coverage fingerprint of a large base64 string (length + two FNV-1a hashes
@@ -6174,13 +6194,15 @@ function updateSizeMeter() {
   const zone = noteSizeZone(b.total, b.content);
   btn.dataset.zone = zone;
   document.getElementById('size-icon').innerHTML = ZONE_ICON[zone];
-  document.getElementById('size-text').textContent = `${formatBytes(b.total)} / ${NOTE_LIMIT_LABEL}`;
+  const extraLabel = b.fileBytes > 0 ? ` (+${formatBytes(b.fileBytes)})` : '';
+  document.getElementById('size-text').textContent = `${formatBytes(b.total)} / ${NOTE_LIMIT_LABEL}${extraLabel}`;
   document.getElementById('size-fill').style.transform = `scaleX(${Math.min(1, b.total / NOTE_TOTAL_LIMIT).toFixed(4)})`;
   btn.setAttribute('aria-label', `Note size: ${formatBytes(b.total)} of ${NOTE_LIMIT_LABEL}. ${ZONE_WORD[zone]}. Open details.`);
   const dupToolbarBtn = document.getElementById('btn-find-dupes');
   if (dupToolbarBtn) dupToolbarBtn.style.display = b.photoCount >= 2 ? '' : 'none';
   if (!document.getElementById('overlay-size').classList.contains('hidden')) renderSizeDialog(b);
 }
+window.updateSizeMeter = updateSizeMeter;
 
 // A toast only when a note first crosses into a worse level — not on every keystroke.
 function warnIfHeavy() {
@@ -6220,6 +6242,10 @@ function renderSizeDialog(b) {
     (b.videoCount
       ? `<li class="size-row-video"><span class="size-row-label">${escapeHTML(`Videos (${b.videoCount}) \u2014 not counted above`)}</span>` +
         `<span class="size-row-bar" aria-hidden="true"></span><span class="size-row-value">${formatBytes(b.videoBytes)}</span></li>`
+      : '') +
+    (b.fileCount
+      ? `<li class="size-row-video"><span class="size-row-label">${escapeHTML(`Files & folders (${b.fileItemTotal || b.fileCount} item${(b.fileItemTotal || b.fileCount) === 1 ? '' : 's'}) \u2014 not counted above`)}</span>` +
+        `<span class="size-row-bar" aria-hidden="true"></span><span class="size-row-value">${formatBytes(b.fileBytes)}</span></li>`
       : '');
 
   const advice = {
@@ -6232,6 +6258,7 @@ function renderSizeDialog(b) {
   text += ' Photos and audio are kept as separate files in your bucket, but they count toward the note\u2019s size here.';
   if (b.locked) text += ' Locked notes are about a third bigger than their contents, because encrypted data is stored as text.';
   if (b.videoCount) text += ' Videos are stored in 4 MB parts and aren\u2019t held in memory, so they are not counted toward the ' + NOTE_LIMIT_LABEL + ' (they do count toward your account storage).';
+  if (b.fileCount) text += ' Attached files and folders are stored separately in Backblaze B2 (up to 2 GB per file) and don\u2019t count toward the ' + NOTE_LIMIT_LABEL + ' note cap (they do count toward your bucket storage).';
   document.getElementById('size-advice').textContent = text;
   document.getElementById('size-advice-icon').innerHTML = ZONE_ICON[zone];
   document.getElementById('size-advice-box').dataset.zone = zone;
