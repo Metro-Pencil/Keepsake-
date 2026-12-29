@@ -119,7 +119,7 @@
 
   /* ----------------------------------------------------------------- fetching */
 
-  let rangeBrokenSession = false;
+  let rangeBrokenUntil = 0;
 
   async function clearPartial(pid, count) {
     await dbDel('partial', pid).catch(() => {});
@@ -138,7 +138,7 @@
       if (bytes.length !== size) throw new Error('Wrong size');
       return { data: bytes, cleanup: null };
     };
-    if (size <= WHOLE_MAX || rangeBrokenSession || !B.getRange) return whole();
+    if (size <= WHOLE_MAX || Date.now() < rangeBrokenUntil || !B.getRange) return whole();
 
     const pid = noteId + '/' + name;
     let part = await dbGet('partial', pid);
@@ -161,7 +161,7 @@
             if (!go() || (e2 && (e2.name === 'AbortError' || e2.isAbortError))) return null;
             if (e2.isNetworkError && root.navigator.onLine) {
               const res = await whole();             // throws the network error again if we really are offline
-              rangeBrokenSession = true;             // session-only: don't lock out ranges forever
+              rangeBrokenUntil = Date.now() + 5 * 60 * 1000; // 5-min cooldown instead of permanent session disable
               return res;
             }
             throw e2;
@@ -372,8 +372,14 @@
             status.partial = 0; status.problems++; st.done++; emit(); continue;       // this one file is the problem; carry on with the rest
           }
           if (fetched === null) { halt('stopped'); return; }
+          let computedSha = '';
           try {
-            await S.cachePut(w.noteId, w.name, fetched.data, false, { kind: w.mixed ? '' : STORE_KIND[k], pinned: true });
+            if (S.sha256Hex && S.blobBytes) {
+              const rawBytes = fetched.data instanceof Uint8Array ? fetched.data : new Uint8Array(await S.blobBytes(fetched.data));
+              computedSha = await S.sha256Hex(rawBytes);
+              if (w.sha && computedSha !== w.sha) throw new Error('Checksum mismatch on ' + w.name);
+            }
+            await S.cachePut(w.noteId, w.name, fetched.data, false, { kind: w.mixed ? '' : STORE_KIND[k], pinned: true, sha: computedSha });
           } catch (e) {
             if (isQuotaError(e)) { halt('error', 'Device storage is full — free space or untick Videos.'); return; }
             throw e;
@@ -385,6 +391,12 @@
       stage(k, 'done');
     }
 
+    if (go() && root.KSFiles && typeof root.KSFiles.prefetchForOffline === 'function') {
+      try {
+        status.current = 'Attached files'; emit();
+        await root.KSFiles.prefetchForOffline({ shouldStop: () => !go(), signal });
+      } catch (e) { /* best-effort offline file prefetch */ }
+    }
     for (const p of await dbAll('partial')) if (!notes.some((n) => n.id === p.id.split('/')[0])) await dbDel('partial', p.id);
     patch({ completedAt: Date.now(), problems: status.problems, kinds: picked });
     status.phase = 'done'; status.current = ''; status.partial = 0;
@@ -468,7 +480,11 @@
     }
     if (writeBack.length && root.KSMedia.store.setKinds) root.KSMedia.store.setKinds(writeBack).catch(() => {});
     for (const i of infos) {
-      let k = PART_RE.test(i.name) || i.kind === 'video' ? 'video' : (i.kind === 'photo' || i.kind === 'thumb' || /\.th$/.test(i.name)) ? 'image' : i.kind === 'audio' ? 'audio' : resolved.get(i.id);
+      if (i.kind === 'thumb' || /\.th$/.test(i.name)) {
+        out.kinds.image.bytes += i.size;
+        continue;
+      }
+      let k = PART_RE.test(i.name) || i.kind === 'video' ? 'video' : i.kind === 'photo' ? 'image' : i.kind === 'audio' ? 'audio' : resolved.get(i.id);
       if (k !== 'image' && k !== 'audio' && k !== 'video') k = 'mixed';
       out.kinds[k].files++; out.kinds[k].bytes += i.size;
     }
@@ -481,8 +497,13 @@
   async function deleteAll() {
     stop();
     if (running) { try { await running; } catch (e) { /* ended */ } }
-    if (root.KSMedia) await root.KSMedia.store.deleteSynced();
-    if (root.KSFiles && typeof root.KSFiles.clearCache === 'function') await root.KSFiles.clearCache().catch(() => {});
+    if (root.KSMedia) {
+      await root.KSMedia.store.deleteSynced();
+      if (typeof root.KSMedia.clearSessionKeys === 'function') root.KSMedia.clearSessionKeys();
+    }
+    if (root.KSFiles && typeof root.KSFiles.clearCache === 'function') {
+      await root.KSFiles.clearCache({ includeMeta: true, includeNative: true }).catch(() => {});
+    }
     await dbClear('notes'); await dbClear('partial');
     if (root.clearCachedNoteContents) await root.clearCachedNoteContents();
     lsSet(LS_KEY, '{}');

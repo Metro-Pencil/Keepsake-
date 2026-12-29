@@ -344,10 +344,16 @@
         try {
           const raw = JSON.parse(dec.decode(bytes));
           parsed = bucket().crypto ? await bucket().crypto.decryptJson(raw) : raw;
+        } catch (e) {
+          parsed = null;
         }
-        catch (e) { throw new Error('Device activity log is corrupted; refusing to overwrite it.'); }
-        if (!Array.isArray(parsed)) throw new Error('Device activity log has an unexpected format; refusing to overwrite it.');
-        old = parsed;
+        if (Array.isArray(parsed)) {
+          old = parsed;
+        } else {
+          // Quarantine corrupted log under a separate backup key instead of permanently wedging monthly logging.
+          try { await bucket().putBytes(key.replace(/\.json$/, '.corrupt-' + now() + '.json'), bytes, 'application/octet-stream'); } catch (_) {}
+          old = [{ t: now(), r: 'recovered', d: 'Recovered from corrupted monthly log' }];
+        }
       }
       await writeJson(key, monthEntries.concat(old).slice(0, LOG_CAP));
     }
@@ -410,11 +416,18 @@
     const wrapped = await wrapWithPassword(pair.privateKey, password);
     if (await masterExists()) throw new Error('A master account already exists for this bucket. Log in to it instead.');
     const nonce = randomId();
-    await writeJson(K.master, { v: 2, pub: pair.pub, wrapped, createdBy: me.id, nonce, createdAt: now(), changedAt: now(), gen: 1 });
-    await sleep(raceMs);                               // two devices at once: verify twice with a wider gap
+    const payload = { v: 2, pub: pair.pub, wrapped, createdBy: me.id, nonce, createdAt: now(), changedAt: now(), gen: 1 };
+    const encPayload = bucket().crypto ? await bucket().crypto.encryptJson(payload) : payload;
+    if (bucket().putTextIfNoneMatch) {
+      await bucket().putTextIfNoneMatch(K.master, JSON.stringify(encPayload));
+    } else {
+      await bucket().putText(K.master, JSON.stringify(encPayload));
+    }
+    const jitter = Math.floor(Math.random() * 250);
+    await sleep(raceMs + jitter);                      // two devices at once: verify twice with jittered gap
     const check1 = await readMaster();
-    if (!check1 || check1.nonce !== nonce) throw new Error('Another device created the master account at the same moment. Log in to it with its password instead.');
-    await sleep(raceMs);
+    if (!check1 || check1.nonce !== nonce || check1.createdBy !== me.id) throw new Error('Another device created the master account at the same moment. Log in to it with its password instead.');
+    await sleep(raceMs + jitter);
     const check = await readMaster();
     if (!check || check.nonce !== nonce) throw new Error('Another device created the master account at the same moment. Log in to it with its password instead.');
     await startSession(me, check, await toNonExtractable(pair.privateKey), 'created the master account');
@@ -436,7 +449,11 @@
   async function logoutMaster() {
     const me = await getIdentity(false);
     await store().del('master');
-    patchState({ masterSession: false, access: { ...DEFAULT_ACCESS } });
+    const prevSt = getState();
+    const fallbackAcc = prevSt.deviceAccess
+      ? { notes: !!prevSt.deviceAccess.notes, locked: !!prevSt.deviceAccess.locked }
+      : { notes: false, locked: false };
+    patchState({ masterSession: false, access: fallbackAcc });
     masterChanged();
     try { root.dispatchEvent(new root.CustomEvent('ks-access-changed', { detail: access() })); } catch (e) { /* UI only */ }
     if (!me) return;
@@ -475,20 +492,25 @@
     const wrapped = await wrapWithPassword(pair.privateKey, password);
     const inboxKeys = (await B.listAll('devices/')).map((o) => o.key).filter((k) => /^devices\/[0-9a-f]{32}\.inbox\.json$/.test(k));
     const withCmd = [];
+    const skippedInboxes = [];
     for (const k of inboxKeys) {                                      // 1. ONLY commands & policies validly signed by the OLD master key get sig2
-      const fm = /^devices\/([0-9a-f]{32})\.inbox\.json$/.exec(k);
-      const fileId = fm ? fm[1] : '';
-      const inbox = await readJsonStrict(k);
-      let touched = false;
-      if (inbox && inbox.cmd && inbox.cmd.id === fileId && await cmdValid(master.pub, inbox.cmd)) {
-        inbox.cmd.sig2 = await sign(pair.privateKey, cmdText(inbox.cmd));
-        touched = true;
+      try {
+        const fm = /^devices\/([0-9a-f]{32})\.inbox\.json$/.exec(k);
+        const fileId = fm ? fm[1] : '';
+        const inbox = await readJsonStrict(k);
+        let touched = false;
+        if (inbox && inbox.cmd && inbox.cmd.id === fileId && await cmdValid(master.pub, inbox.cmd)) {
+          inbox.cmd.sig2 = await sign(pair.privateKey, cmdText(inbox.cmd));
+          touched = true;
+        }
+        if (inbox && inbox.policy && inbox.policy.id === fileId && await policyValid(master.pub, inbox.policy)) {
+          inbox.policy.sig2 = await sign(pair.privateKey, policyText(inbox.policy));
+          touched = true;
+        }
+        if (touched) { await writeJson(k, inbox); withCmd.push(k); }
+      } catch (e) {
+        skippedInboxes.push(k);
       }
-      if (inbox && inbox.policy && inbox.policy.id === fileId && await policyValid(master.pub, inbox.policy)) {
-        inbox.policy.sig2 = await sign(pair.privateKey, policyText(inbox.policy));
-        touched = true;
-      }
-      if (touched) { await writeJson(k, inbox); withCmd.push(k); }
     }
     const fresh = { ...master, v: 2, pub: pair.pub, wrapped, gen: (master.gen || 1) + 1, rotatedAt: now(), changedAt: next ? now() : master.changedAt };
     await writeJson(K.master, fresh);                                // 2. the new key takes over
@@ -528,13 +550,17 @@
     if (c.id !== me.id || !(await cmdValid(master.pub, c))) return { status: 'active', forged: true };
     const st = getState();
     const lastCmdAt = Number(st.lastCmdAt) || 0;
+    const cmdSig = c.sig || c.sig2 || '';
     if (c.at < lastCmdAt) {
       if (st.lock) return { status: st.lock.kind, replayed: true, keepLock: true };
       return { status: 'active', replayed: true };
     }
-    if (c.at > lastCmdAt) patchState({ lastCmdAt: c.at });
+    if (c.at > lastCmdAt || (c.at === lastCmdAt && cmdSig && cmdSig !== st.lastCmdSig)) {
+      patchState({ lastCmdAt: c.at, lastCmdSig: cmdSig });
+    }
     if (c.action === 'block') return { status: 'blocked', cmd: c };
-    if (c.action === 'terminate' && c.at !== st.handled) return { status: 'terminated', cmd: c };
+    const alreadyHandled = c.at === st.handled && (!st.handledSig || !cmdSig || cmdSig === st.handledSig);
+    if (c.action === 'terminate' && !alreadyHandled) return { status: 'terminated', cmd: c };
     return { status: 'active', cmd: c };
   }
 
@@ -575,12 +601,23 @@
   // Saves the verdict. Tells the app (ks-access-changed) only when it actually differs from what was remembered.
   function commitAccess(acc, hasMaster) {
     const prev = getState();
+    const wasLockedAllowed = !!(prev.access && prev.access.locked);
     const changed = !prev.access || prev.access.notes !== acc.notes || prev.access.locked !== acc.locked || prev.hasMaster !== hasMaster;
     const nextPatch = { access: { notes: acc.notes, locked: acc.locked }, hasMaster };
+    if (acc.source !== 'master') {
+      nextPatch.deviceAccess = { notes: !!acc.notes, locked: !!acc.locked };
+    }
     if (acc.source === 'policy' && Number.isFinite(acc.at) && acc.at > (Number(prev.lastPolicyAt) || 0)) {
       nextPatch.lastPolicyAt = acc.at;
     }
     patchState(nextPatch);
+    if (wasLockedAllowed && !acc.locked) {
+      try {
+        if (root.KSFiles && typeof root.KSFiles.purgeLockedEnvelopes === 'function') {
+          root.KSFiles.purgeLockedEnvelopes().catch(() => {});
+        }
+      } catch (e) {}
+    }
     if (changed) { try { root.dispatchEvent(new root.CustomEvent('ks-access-changed', { detail: access() })); } catch (e) { /* UI only */ } }
     return changed;
   }
@@ -714,6 +751,7 @@
       const patch = {
         lock: { kind: v.status, at: c.at, by: c.byName || '', note: c.note || '', wiped: !!c.wipe },
         handled: v.status === 'terminated' ? c.at : getState().handled,
+        handledSig: v.status === 'terminated' ? (c.sig || c.sig2 || '') : getState().handledSig,
         masterSession: false,
       };
       if (c.wipe) patch.wipePending = true;
@@ -743,6 +781,7 @@
       const patch = {
         lock: { kind: v.status, at: c.at, by: c.byName || '', note: c.note || '', wiped: !!c.wipe },
         handled: v.status === 'terminated' ? c.at : getState().handled,
+        handledSig: v.status === 'terminated' ? (c.sig || c.sig2 || '') : getState().handledSig,
         masterSession: false,
       };
       if (c.wipe) patch.wipePending = true;
@@ -753,7 +792,7 @@
     try { await store().del('master'); } catch (e) { /* the key is useless without the Backblaze key anyway */ }
     masterChanged();
     const B = bucket();
-    if (c && c.wipe) { patchState({ wipePending: true }); B.config.clear(); }
+    if (c && c.wipe) { patchState({ wipePending: true }); clearLocalSecretsOnWipe(true); }
     else if (B && B.config && B.config.configured && B.config.configured()) {
       B.config.set({ endpoint: B.config.endpoint(), bucket: B.config.bucket(), keyId: B.config.keyId(), appKey: '' });
     }
@@ -764,8 +803,39 @@
   // Local copies are wiped before the app opens its databases, so nothing holds them open.
   // Only clear wipePending once every database deletion actually succeeds, so a closed tab or
   // blocked delete will retry on the next load.
+  function clearLocalSecretsOnWipe(wipeAll) {
+    try {
+      const B = bucket();
+      if (B && B.config) {
+        if (wipeAll && B.config.clear) B.config.clear();
+        else if (B.config.configured && B.config.configured() && B.config.set) {
+          B.config.set({ endpoint: B.config.endpoint(), bucket: B.config.bucket(), keyId: B.config.keyId(), appKey: '' });
+        }
+      }
+    } catch (e) {}
+    try { if (root.KSDeploy && typeof root.KSDeploy.clearSecrets === 'function') root.KSDeploy.clearSecrets(); } catch (e) {}
+    try {
+      const keep = new Set([LS.state, LS.lastlog, LS.failed]);
+      for (let i = root.localStorage.length - 1; i >= 0; i--) {
+        const k = root.localStorage.key(i);
+        if (!k || keep.has(k)) continue;
+        if (k.startsWith('ks_') || k.startsWith('keepsake_') || k.startsWith('b2_')) {
+          root.localStorage.removeItem(k);
+        }
+      }
+    } catch (e) {}
+    try { root.sessionStorage.clear(); } catch (e) {}
+    try {
+      if (root.KSFiles && typeof root.KSFiles.clearNativeCache === 'function') {
+        root.KSFiles.clearNativeCache();
+      }
+    } catch (e) {}
+  }
+
   function runPendingWipe() {
-    if (!getState().wipePending) return;
+    const st = getState();
+    if (!st.wipePending) return;
+    clearLocalSecretsOnWipe(!!(st.lock && st.lock.wiped));
     try { root.localStorage.removeItem('ks_offline'); } catch (e) { /* private mode */ }
     if (!root.indexedDB) { patchState({ wipePending: false }); return; }
     if (root.KSFiles && typeof root.KSFiles.closeDB === 'function') { try { root.KSFiles.closeDB(); } catch (e) {} }
@@ -1421,6 +1491,14 @@
   function showLock() {
     const st = getState().lock;
     if (!st || !doc().body) return;
+    // Immediately halt any active playback and clear decrypted editor DOM behind the lock overlay.
+    try { if (root.KSPlayer && typeof root.KSPlayer.close === 'function') root.KSPlayer.close(); } catch (e) {}
+    try {
+      doc().querySelectorAll('audio, video').forEach((m) => {
+        try { m.pause(); m.removeAttribute('src'); m.load(); } catch (_) {}
+      });
+    } catch (e) {}
+    try { root.dispatchEvent(new root.CustomEvent('ks-device-locked', { detail: st })); } catch (e) {}
     const blocked = st.kind === 'blocked';
     const body = shell('ks-ov-lock', blocked ? 'This device is blocked' : 'This device was signed out', false);
     doc().getElementById('ks-ov-lock').style.zIndex = 'var(--z-lock, 9999)';

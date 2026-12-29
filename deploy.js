@@ -42,17 +42,46 @@
     try { localStorage.setItem(LS_JOB, JSON.stringify(job)); } catch (e) {}
   }
 
+  function readPat() {
+    try {
+      const legacy = localStorage.getItem(LS_PAT);
+      if (legacy) {
+        sessionStorage.setItem(LS_PAT, legacy);
+        localStorage.removeItem(LS_PAT);
+      }
+      return sessionStorage.getItem(LS_PAT) || '';
+    } catch (e) { return ''; }
+  }
+
+  function writePat(pat) {
+    try {
+      localStorage.removeItem(LS_PAT);
+      if (pat) sessionStorage.setItem(LS_PAT, pat);
+      else sessionStorage.removeItem(LS_PAT);
+    } catch (e) {}
+  }
+
+  function clearSecrets() {
+    try {
+      sessionStorage.removeItem(LS_PAT);
+      localStorage.removeItem(LS_PAT);
+      localStorage.removeItem(LS_REPO);
+      localStorage.removeItem(LS_BRANCH);
+      localStorage.removeItem(LS_JOB);
+    } catch (e) {}
+  }
+
   function getGhConfig() {
     const repoEl = document.getElementById('gh-repo-input');
     const brEl = document.getElementById('gh-branch-input');
     const patEl = document.getElementById('gh-pat-input');
     const repo = (repoEl ? repoEl.value.trim() : '') || localStorage.getItem(LS_REPO) || guessDefaultRepo();
     const branch = (brEl ? brEl.value.trim() : '') || localStorage.getItem(LS_BRANCH) || 'main';
-    const pat = (patEl ? patEl.value.trim() : '') || localStorage.getItem(LS_PAT) || '';
+    const pat = (patEl ? patEl.value.trim() : '') || readPat();
     try {
       if (repo) localStorage.setItem(LS_REPO, repo);
       if (branch) localStorage.setItem(LS_BRANCH, branch);
-      if (pat) localStorage.setItem(LS_PAT, pat);
+      writePat(pat);
     } catch (e) {}
     return { repo, branch, pat };
   }
@@ -84,6 +113,8 @@
       };
       const s = document.createElement('script');
       s.src = JSZIP_CDN;
+      s.crossOrigin = 'anonymous';
+      s.integrity = 'sha384-+mbV2IY1Zk/X1p/nWllGySJSUN8uMs+gUAN10Or95UBH0fpj6GfKgPmgC5EXieXG';
       s.setAttribute('data-ks-jszip', '1');
       s.onload = () => (typeof window.JSZip !== 'undefined' ? done(resolve, window.JSZip) : done(reject, new Error('JSZip failed to initialize')));
       s.onerror = () => { s.remove(); done(reject, new Error('Could not load JSZip from CDN')); };
@@ -105,26 +136,47 @@
     if (eocd < 0) throw new Error('Invalid ZIP archive (missing central directory)');
     const cdSize = dv.getUint32(eocd + 12, true);
     const cdOffset = dv.getUint32(eocd + 16, true);
+    if (cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+      throw new Error('ZIP64 archives are not supported by native unzip');
+    }
+    if (cdOffset + cdSize > buf.length) {
+      throw new Error('Corrupt ZIP archive (central directory out of bounds)');
+    }
     const dec = new TextDecoder('utf-8');
     const entries = [];
     let pos = cdOffset;
     const end = cdOffset + cdSize;
-    while (pos < end) {
+    while (pos + 46 <= end) {
       if (dv.getUint32(pos, true) !== 0x02014b50) break;
       const method = dv.getUint16(pos + 10, true);
       const compSize = dv.getUint32(pos + 20, true);
+      const uncompSize = dv.getUint32(pos + 24, true);
       const nameLen = dv.getUint16(pos + 28, true);
       const extraLen = dv.getUint16(pos + 30, true);
       const commentLen = dv.getUint16(pos + 32, true);
       const localOffset = dv.getUint32(pos + 42, true);
+      if (compSize === 0xffffffff || uncompSize === 0xffffffff || localOffset === 0xffffffff) {
+        throw new Error('ZIP64 entry is not supported by native unzip');
+      }
+      if (pos + 46 + nameLen + extraLen + commentLen > end) {
+        throw new Error('Corrupt ZIP central directory entry');
+      }
       const relPath = dec.decode(buf.subarray(pos + 46, pos + 46 + nameLen));
       pos += 46 + nameLen + extraLen + commentLen;
       if (!relPath || relPath.endsWith('/')) continue;
+      if (relPath.startsWith('/') || relPath.startsWith('\\') || relPath.includes('\0') || relPath.split(/[\/]/).includes('..')) {
+        throw new Error('Unsafe ZIP entry path rejected: ' + relPath);
+      }
       if (relPath.startsWith('__MACOSX/') || relPath.includes('/.DS_Store') || relPath === '.DS_Store') continue;
-      if (dv.getUint32(localOffset, true) !== 0x04034b50) throw new Error('Corrupt ZIP entry: ' + relPath);
+      if (localOffset + 30 > buf.length || dv.getUint32(localOffset, true) !== 0x04034b50) {
+        throw new Error('Corrupt ZIP entry: ' + relPath);
+      }
       const lhNameLen = dv.getUint16(localOffset + 26, true);
       const lhExtraLen = dv.getUint16(localOffset + 28, true);
       const dataStart = localOffset + 30 + lhNameLen + lhExtraLen;
+      if (dataStart + compSize > buf.length) {
+        throw new Error('Corrupt ZIP payload bounds: ' + relPath);
+      }
       const compBytes = buf.subarray(dataStart, dataStart + compSize);
       let bytes;
       if (method === 0) {
@@ -143,24 +195,10 @@
   }
 
   async function extractZipEntries(file) {
-    if (typeof window.JSZip !== 'undefined') {
-      const zip = await window.JSZip.loadAsync(file);
-      const list = [];
-      zip.forEach((relPath, entry) => {
-        if (entry.dir) return;
-        if (relPath.startsWith('__MACOSX/') || relPath.includes('/.DS_Store') || relPath === '.DS_Store') return;
-        list.push({ relPath, entry });
-      });
-      const out = [];
-      for (const item of list) {
-        out.push({ relPath: item.relPath, bytes: await item.entry.async('uint8array') });
-      }
-      return out;
-    }
     if (typeof DecompressionStream === 'function') {
       return await unzipNative(file);
     }
-    const JSZipLib = await ensureJSZip();
+    const JSZipLib = typeof window.JSZip !== 'undefined' ? window.JSZip : await ensureJSZip();
     const zip = await JSZipLib.loadAsync(file);
     const list = [];
     zip.forEach((relPath, entry) => {
@@ -297,12 +335,16 @@
       if (!res.ok) throw new Error('Actions API HTTP ' + res.status);
       const data = await res.json();
       const runs = Array.isArray(data.workflow_runs) ? data.workflow_runs : [];
-      const match = runs.find((r) => r.head_sha === job.commitSha) || null;
+      const matches = runs.filter((r) => r.head_sha === job.commitSha);
+      const failedRun = matches.find((r) => r.conclusion && r.conclusion !== 'success');
+      const activeRun = matches.find((r) => r.status !== 'completed');
+      const match = failedRun || activeRun || matches[0] || null;
       if (match) {
+        const allDone = matches.every((r) => r.status === 'completed');
         let errorDetail = '';
-        if (match.conclusion && match.conclusion !== 'success' && cfg.pat) {
+        if (failedRun && cfg.pat) {
           try {
-            const jr = await ghFetchRetry(match.jobs_url, { headers: ghHeaders(cfg.pat), cache: 'no-store' }, 'Jobs API');
+            const jr = await ghFetchRetry(failedRun.jobs_url, { headers: ghHeaders(cfg.pat), cache: 'no-store' }, 'Jobs API');
             if (jr.ok) {
               const jd = await jr.json();
               const badJob = (jd.jobs || []).find((j) => j.conclusion && j.conclusion !== 'success');
@@ -315,9 +357,9 @@
         }
         job.actionRun = {
           id: match.id,
-          name: match.name,
-          status: match.status,
-          conclusion: match.conclusion,
+          name: matches.length > 1 ? (match.name + ' (' + matches.length + ' runs)') : match.name,
+          status: allDone ? 'completed' : match.status,
+          conclusion: failedRun ? failedRun.conclusion : (allDone ? 'success' : match.conclusion),
           html_url: match.html_url,
           head_sha: match.head_sha,
           errorDetail,
@@ -325,7 +367,7 @@
         job.updatedAt = Date.now();
         saveJob(job);
         renderDeployStatus(job);
-        if (match.status === 'completed' && pollTimer) {
+        if (allDone && pollTimer) {
           clearInterval(pollTimer);
           pollTimer = null;
         }
@@ -418,7 +460,7 @@
 
       const byPath = {};
       files.forEach((f) => { byPath[f.path] = f; });
-      const required = ['index.html', 'version.js', 'app.js', 'sw.js', 'b2.js', 'media.js', 'files.js', 'devices.js', 'offline.js'];
+      const required = ['index.html', 'version.js', 'app.js', 'sw.js', 'b2.js', 'media.js', 'video.js', 'player.js', 'files.js', 'devices.js', 'offline.js', 'amr.js', 'amr-worker.js', 'deploy.js', 'manifest.json', 'icon-192.png', 'icon-512.png', 'icon-512-maskable.png'];
       const missing = required.filter((r) => !byPath[r]);
       if (missing.length) throw new Error('Missing required Keepsake files: ' + missing.join(', '));
 
@@ -455,7 +497,7 @@
           jsCount++;
         }
       }
-      job.sanityChecks.push(canEval ? (jsCount + ' JS files syntax-checked') : (jsCount + ' JS files verified'));
+      job.sanityChecks.push(canEval ? (jsCount + ' JS files syntax-checked') : (jsCount + ' JS files present (syntax check skipped under CSP)'));
 
       // 3. Fetch HEAD & live repo tree for exact SHA-1 diffing
       job.message = 'Comparing ' + files.length + ' files against ' + cfg.repo + '@' + cfg.branch + '…';
@@ -478,28 +520,34 @@
       const baseTreeSha = (await commitRes.json()).tree.sha;
 
       const remoteTreeMap = {};
-      try {
-        const trRes = await ghFetchRetry(
-          'https://api.github.com/repos/' + cfg.repo + '/git/trees/' + baseTreeSha + '?recursive=1',
-          { headers: ghHeaders(cfg.pat), cache: 'no-store' },
-          'Repo tree diff'
-        );
-        if (trRes.ok) {
-          const trData = await trRes.json();
-          for (const entry of (trData.tree || [])) {
-            if (entry.type === 'blob') remoteTreeMap[entry.path] = entry.sha;
-          }
-        }
-      } catch (e) {}
+      const trRes = await ghFetchRetry(
+        'https://api.github.com/repos/' + cfg.repo + '/git/trees/' + baseTreeSha + '?recursive=1',
+        { headers: ghHeaders(cfg.pat), cache: 'no-store' },
+        'Repo tree diff'
+      );
+      if (!trRes.ok) throw new Error('Repo tree diff failed (HTTP ' + trRes.status + ')');
+      const trData = await trRes.json();
+      if (trData.truncated) throw new Error('Repo tree response was truncated by GitHub; aborting diff to avoid stale files.');
+      for (const entry of (trData.tree || [])) {
+        if (entry.type === 'blob') remoteTreeMap[entry.path] = entry.sha;
+      }
 
       const filesToUpload = files.filter((f) => {
         const liveSha = remoteTreeMap[f.path];
         return !liveSha || liveSha !== f.gitSha;
       });
+      // Detect retired root-level Keepsake app assets removed from the zip (never touch CNAME, LICENSE, README, or dotfiles/.github).
+      const zipPathSet = new Set(files.map((f) => f.path));
+      const filesToDelete = Object.keys(remoteTreeMap).filter((p) => {
+        if (zipPathSet.has(p)) return false;
+        if (p.includes('/') || p.startsWith('.')) return false;
+        return /\.(js|woff2)$/i.test(p) || /^icon-\d+.*\.png$/i.test(p);
+      });
       const skippedCount = files.length - filesToUpload.length;
       if (skippedCount > 0) job.sanityChecks.push(skippedCount + ' unchanged skipped');
+      if (filesToDelete.length > 0) job.sanityChecks.push(filesToDelete.length + ' retired removed');
 
-      if (!filesToUpload.length) {
+      if (!filesToUpload.length && !filesToDelete.length) {
         job.stage = 'done';
         job.commitSha = baseCommitSha;
         job.message = 'Repo already matches v' + zipVer + ' (0 changed files)';
@@ -529,6 +577,10 @@
         const bData = await bRes.json();
         treeItems.push({ path: f.path, mode: '100644', type: 'blob', sha: bData.sha });
         if (i + 1 < filesToUpload.length) await sleepMs(150);
+      }
+
+      for (const delPath of filesToDelete) {
+        treeItems.push({ path: delPath, mode: '100644', type: 'blob', sha: null });
       }
 
       // 5. Create atomic tree (base_tree preserves untouched repo files)
@@ -611,7 +663,7 @@
     try {
       if (repoEl) repoEl.value = localStorage.getItem(LS_REPO) || guessDefaultRepo();
       if (brEl) brEl.value = localStorage.getItem(LS_BRANCH) || 'main';
-      if (patEl) patEl.value = localStorage.getItem(LS_PAT) || '';
+      if (patEl) patEl.value = readPat();
     } catch (e) {}
 
     const persistGhInputs = () => {
@@ -619,9 +671,7 @@
         if (repoEl && repoEl.value.trim()) localStorage.setItem(LS_REPO, repoEl.value.trim());
         if (brEl && brEl.value.trim()) localStorage.setItem(LS_BRANCH, brEl.value.trim());
         if (patEl) {
-          const p = patEl.value.trim();
-          if (p) localStorage.setItem(LS_PAT, p);
-          else localStorage.removeItem(LS_PAT);
+          writePat(patEl.value.trim());
         }
       } catch (e) {}
     };
@@ -640,6 +690,7 @@
     }
   }
 
+  window.KSDeploy = { clearSecrets, runOneClickRepoDeploy, pollDeployActions };
   window.runOneClickRepoDeploy = runOneClickRepoDeploy;
   window.pollDeployActions = pollDeployActions;
   if (document.readyState === 'loading') {

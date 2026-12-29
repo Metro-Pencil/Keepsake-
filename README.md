@@ -18,8 +18,11 @@ point — it's meant to slow down impulse, not defend against an attacker.
 ## What's in this repo
 
 ```
-index.html, app.js, b2.js, media.js, video.js, player.js, migrate.js, devices.js, offline.js, manifest.json, sw.js,
-icon-192.png, icon-512.png, cors.json
+index.html, version.js, app.js, b2.js, media.js, video.js, player.js, devices.js, offline.js,
+files.js, amr.js, amr-worker.js, deploy.js, manifest.json, sw.js, cors.json,
+icon-192.png, icon-512.png, icon-512-maskable.png,
+font-inter-400.woff2, font-inter-500.woff2, font-inter-600.woff2, font-inter-700.woff2,
+font-serif-400.woff2, font-serif-700.woff2
 ```
 
 One flat folder, no build step. There is **no server**: the app runs in your browser and
@@ -70,13 +73,16 @@ one bucket.
 ## What lives in the bucket
 
 ```
-meta/{id}.json     title, dates, lock type, sizes (the list of notes)
-content/{id}.json  the note: text, formatting, drawing, photo/audio references (encrypted if locked)
-vault/{id}.txt     a time-locked note's second password
-media/{id}/{file}  that note's photos, audio and video (encrypted first if the note is locked)
+meta/{id}.json       title, dates, lock type, sizes (bucket-key AES-256-GCM encrypted at rest)
+content/{id}.json    the note: text, formatting, drawing, photo/audio references (bucket-key encrypted, or per-note passcode/PIN encrypted if locked)
+vault/{id}.txt       a time-locked note's second password (bucket-key encrypted)
+media/{id}/{file}    that note's photos, audio and video (bucket-key encrypted, or per-note encrypted if locked)
+files/meta/{id}.json attached file and folder metadata (bucket-key or per-note encrypted)
+files/data/{id}      attached file binary payloads (bucket-key or per-note encrypted)
+files/thumb/{id}     attached file image/video thumbnails (bucket-key or per-note encrypted)
 ```
 
-- Don't put other files under those four prefixes.
+- Don't put other files under those prefixes.
 - `devices/` holds the device registry (see **Devices and logins**). It is small: one record and a few log files per device.
 - A video is stored as many small files, not one: see **Videos** below.
 - Photos and audio are separate files (up to about 90 MB each, about 1 GB per note including
@@ -86,7 +92,7 @@ media/{id}/{file}  that note's photos, audio and video (encrypted first if the n
 - Notes stay readable offline: everything you open is kept on the device, and photos and
   audio are cached there (about 300 MB, least-recently-used dropped first). Edits made
   offline are queued and uploaded when you're back online.
-- **Download** on a note includes its photos and audio (still encrypted for locked notes),
+- **Download** on a note includes its photos and audio up to 50 MB total (still encrypted for locked notes; attached Files/Folders are exported separately via the Files viewer),
   so the file is a complete backup. Videos are too big to put inside one file: the download lists
   where they are, and each video can be downloaded from its own player.
 - Backblaze's free plan includes 10 GB. Settings → Storage shows how much you're using.
@@ -205,27 +211,6 @@ What it can't do: there is still no server to hold the password back. Anyone wit
 read `vault/{id}.txt` directly, and the downloaded copy of a note contains its second password (as
 described above). This is a deliberate-friction lock, not a vault.
 
-## Moving over from the old Cloudflare setup (v1.7.0 only)
-
-Settings has a **Move notes from Cloudflare** section. Fill in the Backblaze details above
-and tap *Save and test* first, then enter the old Worker address and access token (they are
-prefilled if this device used them before) and tap **Copy everything to Backblaze**. It reads
-each note, brings across any photos and audio, writes them to the bucket, reads each note back
-to check it, and only then makes it visible. It never changes or deletes anything on the old
-side and is safe to run again (notes already in the bucket at the same version or newer are
-skipped).
-
-When you've opened a few notes from the bucket and are happy, tap *Forget the old address and
-token*. To remove the last traces:
-
-1. Delete `migrate.js` and its `<script>` line in `index.html`, its line in `sw.js`'s
-   `SHELL_FILES`, and its line in `FORCE_REFRESH_SHELL_FILES` in `app.js`.
-2. In the Cloudflare dashboard, delete the Worker and the `NOTES_KV` namespace. That part is
-   outside this app, so only you can do it.
-
-Other devices: open the new version, enter the same four Backblaze values, and the notes
-appear. Anything still queued offline on a device is uploaded to the bucket.
-
 ## Formatting and drawing
 
 Notes support bold, italic, underline, headings and lists, and you can draw
@@ -243,8 +228,8 @@ file from your device. The clip is dropped in at your cursor, so it can sit
 between two sentences or even between two words. Tap its play button to hear it
 inline; the ⋯ button opens the clip on its own, where you can listen, **download
 just that clip**, or delete it. Recorded clips are saved as the browser makes them
-(WebM/Opus, or M4A on Safari); a file you attach as *Original* is kept byte-for-byte, so
-downloading it gives back exactly what you attached. In a locked note the audio is
+(WebM/Opus, or M4A on Safari); most files attached as *Original* are kept byte-for-byte,
+except `.awb`/`.amr`/`.3gp` and browser-incompatible audio formats, which are automatically converted to `.mp3` so they play everywhere. In a locked note the audio is
 encrypted with everything else. Recording needs HTTPS and microphone permission. See
 "Original or Compressed" above for what the prompt before each photo, file or recording does;
 **Settings → Compressed quality** only sets how strong *Compressed* is.
@@ -262,7 +247,7 @@ offline, whichever syncs last overwrites the other.
 
 Every save is written to the device first - the note, its lock, and a list of the
 photos and audio still to send - and only then uploaded, so closing the app mid-upload
-loses nothing. Photos and clips go up **one at a time**; on the next launch the upload
+loses nothing. Photos and clips upload in parallel (up to 6 concurrent uploads); on the next launch the upload
 carries on with the next file rather than starting over (a file interrupted mid-send is
 sent again in full). Each file is verified against its SHA-256 before sending and against
 the bucket afterwards, and the note itself is written only after all of its files are
@@ -278,7 +263,7 @@ file, so a long clip can't be lost to a phone falling asleep:
   part is checksummed (SHA-256) and saved on the device as it is cut. In the bucket the parts sit under
   `media/{note id}/` as `<video id>.00000`, `<video id>.00001`, … - the name says which video a part
   belongs to and its place in it. The note holds the list (how many parts, each one's size and checksum).
-- **Uploaded section by section.** Parts go up one at a time. Every few parts the app lists the bucket to
+- **Uploaded section by section.** Parts upload in parallel (up to 6 at a time). Every few parts the app lists the bucket to
   confirm they are really there at the right size; only then are they marked done. The bar at the top
   has a "Video" row counting parts.
 - **Interruptions cost almost nothing.** If the connection drops or the phone sleeps, the parts already
@@ -338,13 +323,13 @@ file, so a long clip can't be lost to a phone falling asleep:
 - `app.js` is split out from `index.html` rather than inlined, since this app
   runs long — merge them back into one file if you'd rather keep to a strict
   single-file convention.
-- Previews (a slice of the body) are only ever stored in plain text for
-  *unlocked* notes — a locked note's content is never stored in plain text.
-  The one exception is a locked note's *title*, which is stored in plain text
-  so locked notes can be told apart on every device; its text, photos and
-  drawing are encrypted. Don't put anything sensitive in the title of a locked
-  note.
-- Everything is plain objects in the bucket under `meta/`, `content/`, `vault/` and `media/`
-  (see "What lives in the bucket"), read and written by `b2.js`, which signs each request in the
-  browser (AWS Signature V4). If you ever want a different S3-compatible store, `b2.js` is the
-  one file that knows about it.
+- Since v1.20.0, **all** objects stored in Backblaze B2 (`meta/`, `content/`, `vault/`,
+  `media/`, and `files/`) are encrypted at rest with AES-256-GCM using a key derived from
+  your bucket credentials, so Backblaze never sees plaintext note titles, previews, bodies,
+  or filenames. Locked notes add a second layer: their content, media, and attached files
+  are encrypted with your per-note passcode or PIN (PBKDF2 + AES-256-GCM), so even someone
+  with the bucket key cannot read a locked note without its lock secret.
+- Everything is stored in the bucket under `meta/`, `content/`, `vault/`, `media/`, `files/`,
+  and `devices/` (see "What lives in the bucket"), read and written by `b2.js`, which signs each
+  request in the browser (AWS Signature V4). If you ever want a different S3-compatible store,
+  `b2.js` is the one file that knows about it.

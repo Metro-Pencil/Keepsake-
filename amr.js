@@ -141,7 +141,11 @@
         if (!kind || !sampleSizes || !chunkOffsets || !stscEntries || !chunkOffsets.length) return;
 
         let totalPayload = 0;
-        for (let i = 0; i < sampleSizes.length; i++) totalPayload += sampleSizes[i];
+        for (let i = 0; i < sampleSizes.length; i++) {
+          totalPayload += sampleSizes[i];
+          if (totalPayload > bytes.length || totalPayload > 128 * 1024 * 1024) return;
+        }
+        if (totalPayload <= 0) return;
         const magic = kind === 'wb' ? AMR_WB_MAGIC : AMR_NB_MAGIC;
         const out = new Uint8Array(magic.length + totalPayload);
         out.set(magic, 0);
@@ -185,16 +189,19 @@
   }
 
   function isAmrClip(clip) {
-    if (!clip || typeof clip.data !== 'string') return false;
-    const m = /^data:([^;,]+)/i.exec(clip.data);
-    const mime = m ? m[1].toLowerCase() : '';
+    if (!clip) return false;
+    const dataStr = typeof clip.data === 'string' ? clip.data : '';
+    const m = /^data:([^;,]+)/i.exec(dataStr);
+    const mime = (m ? m[1] : (clip.mime || '')).toLowerCase();
     if (mime === 'audio/mpeg' || mime === 'audio/mp3') return false;
     if (mime === 'audio/amr-wb' || mime === 'audio/amr' || mime === 'audio/3gpp' || mime === 'audio/3gpp2') return true;
     if (/\.(awb|amr|3gp|3gpp)$/i.test(clip.name || '')) return true;
-    const comma = clip.data.indexOf(',');
+    if (/^ks-media:.*\.(awb|amr|3gp|3gpp)$/i.test(dataStr)) return true;
+    if (/\.(awb|amr|3gp|3gpp)$/i.test(clip.mediaName || '')) return true;
+    const comma = dataStr.indexOf(',');
     if (comma > 0) {
       try {
-        const prefix = atob(clip.data.slice(comma + 1, comma + 17));
+        const prefix = atob(dataStr.slice(comma + 1, comma + 17));
         if (prefix.startsWith('#!AMR-WB\n') || prefix.startsWith('#!AMR\n')) return true;
       } catch (e) { /* ignore */ }
     }
@@ -230,6 +237,7 @@
         if (entry.onProgress) entry.onProgress(msg.pct, msg.stage || 'encoding');
         return;
       }
+      if (entry.timer) clearTimeout(entry.timer);
       pending.delete(msg.id);
       if (msg.ok) {
         entry.resolve(msg);
@@ -240,11 +248,16 @@
       }
     };
     const failWorker = (msg) => {
-      worker = null;
+      if (worker === w) worker = null;
+      try { w.terminate(); } catch {}
       const err = new Error(msg || 'Audio worker failed');
-      for (const [, entry] of pending) entry.reject(err);
+      for (const [, entry] of pending) {
+        if (entry.timer) clearTimeout(entry.timer);
+        entry.reject(err);
+      }
       pending.clear();
     };
+    w._fail = failWorker;
     w.onerror = (ev) => failWorker((ev && ev.message) || 'Audio worker failed');
     w.onmessageerror = () => failWorker('Audio worker message error');
     worker = w;
@@ -282,11 +295,19 @@
     copy.set(norm.bytes);
     const onProgress = opts && opts.onProgress;
     const kbps = (opts && opts.kbps) || (norm.kind === 'wb' ? 32 : 24);
+    const timeoutMs = (opts && opts.timeoutMs) || 120000;
     const res = await new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject, onProgress });
+      const timer = setTimeout(() => {
+        if (!pending.has(id)) return;
+        pending.delete(id);
+        if (w._fail) w._fail('Audio conversion timed out');
+        else reject(new Error('Audio conversion timed out'));
+      }, timeoutMs);
+      pending.set(id, { resolve, reject, onProgress, timer });
       try {
         w.postMessage({ id, type: 'amr-to-mp3', kind: norm.kind, kbps, bytes: copy.buffer }, [copy.buffer]);
       } catch (e) {
+        clearTimeout(timer);
         pending.delete(id);
         reject(e);
       }
@@ -361,14 +382,22 @@
     const w = ensureWorker();
     const id = nextReqId++;
     const transfer = rightI16 ? [leftI16.buffer, rightI16.buffer] : [leftI16.buffer];
+    const timeoutMs = (opts && opts.timeoutMs) || 120000;
     const res = await new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject, onProgress });
+      const timer = setTimeout(() => {
+        if (!pending.has(id)) return;
+        pending.delete(id);
+        if (w._fail) w._fail('Audio conversion timed out');
+        else reject(new Error('Audio conversion timed out'));
+      }, timeoutMs);
+      pending.set(id, { resolve, reject, onProgress, timer });
       try {
         w.postMessage(
           { id, type: 'pcm-to-mp3', sampleRate, kbps, left: leftI16.buffer, right: rightI16 ? rightI16.buffer : null },
           transfer
         );
       } catch (e) {
+        clearTimeout(timer);
         pending.delete(id);
         reject(e);
       }
@@ -384,7 +413,15 @@
       const w = ensureWorker();
       const id = nextReqId++;
       return new Promise((resolve) => {
-        pending.set(id, { resolve: () => resolve(true), reject: () => resolve(false) });
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          resolve(false);
+        }, 30000);
+        pending.set(id, {
+          resolve: () => { clearTimeout(timer); resolve(true); },
+          reject: () => { clearTimeout(timer); resolve(false); },
+          timer,
+        });
         w.postMessage({ id, type: 'preload' });
       });
     } catch (e) {

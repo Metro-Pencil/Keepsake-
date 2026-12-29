@@ -1,1 +1,1 @@
-window.KEEPSAKE_VERSION = "1.20.1";
+window.KEEPSAKE_VERSION = "1.20.2";

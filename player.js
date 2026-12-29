@@ -76,6 +76,7 @@
     // Picture: tap shows/hides the controls, double-tap jumps.
     const stage = $('vp-stage');
     let lastTap = { t: 0, side: 0 };
+    let lastTouchSkipAt = 0;
     stage.addEventListener('pointerup', (e) => {
       if (!S) return;
       if (S.menuOpen && !e.target.closest('#vp-menu, #vp-menu-btn')) { setMenu(false); return; }
@@ -92,6 +93,7 @@
       const now = Date.now();
       if (side && lastTap.side === side && now - lastTap.t < 320) {
         clearTimeout(singleTimer); singleTimer = 0; lastTap = { t: 0, side: 0 };
+        lastTouchSkipAt = now;
         skip(side * SKIP); ripple(side);
         return;
       }
@@ -106,6 +108,7 @@
     });
     stage.addEventListener('dblclick', (e) => {
       if (!S || S.loading) return;
+      if (Date.now() - lastTouchSkipAt < 500) return;
       if (e.target.closest('button, #vp-menu, #vp-loading, #vp-error')) return;
       toggleFullscreen();
     });
@@ -282,9 +285,14 @@
   function setMenu(open) {
     if (!S) return;
     S.menuOpen = open;
-    $('vp-menu').hidden = !open;
+    const menu = $('vp-menu');
+    menu.hidden = !open;
     $('vp-menu-btn').setAttribute('aria-expanded', String(open));
-    if (open) { wake(); $('vp-act-download').focus(); }
+    if (open) {
+      wake();
+      const first = menu.querySelector('button:not([hidden]):not(:disabled)');
+      if (first) first.focus();
+    }
   }
 
   // Controls show on any interaction and fade after a few idle seconds of playback.
@@ -299,21 +307,39 @@
 
   function onKey(e) {
     if (!el || el.classList.contains('hidden') || !S) return;
-    const _cOv = $('overlay-confirm'); const confirmOpen = !!(_cOv && !_cOv.classList.contains('hidden'));
-    if (confirmOpen) return; // "Remove this video?" is answered first
+    // Defer to any modal or lock overlay open above the player, or any active text input.
+    const tgt = e.target;
+    if (tgt && tgt.closest && (
+      tgt.closest('input, textarea, select, [contenteditable="true"]') ||
+      (tgt.closest('.overlay, .ks-ov, [role="dialog"]') && !el.contains(tgt))
+    )) return;
+    const modalAbove = root.document.querySelector('#ks-ov-lock:not(.hidden), #overlay-confirm:not(.hidden), #overlay-pass:not(.hidden), #overlay-settings:not(.hidden), #ks-ov-dev:not(.hidden)');
+    if (modalAbove) return;
     if (e.key === 'Escape') {
       e.preventDefault(); e.stopPropagation();
-      if (S.menuOpen) setMenu(false); else close();
+      if (S.menuOpen) { setMenu(false); $('vp-menu-btn').focus(); } else close();
+      return;
+    }
+    if (S.menuOpen && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      const items = Array.from($('vp-menu').querySelectorAll('button:not([hidden]):not(:disabled)'));
+      if (items.length) {
+        e.preventDefault();
+        const idx = items.indexOf(root.document.activeElement);
+        const next = e.key === 'ArrowDown'
+          ? items[(idx + 1 + items.length) % items.length]
+          : items[(idx - 1 + items.length) % items.length];
+        next.focus();
+      }
       return;
     }
     if (e.ctrlKey || e.metaKey || e.altKey) return;
-    if (e.target && e.target.closest && e.target.closest('button') && (e.key === ' ' || e.key === 'Enter')) return; // let the button act
+    if (tgt && tgt.closest && tgt.closest('button') && (e.key === ' ' || e.key === 'Enter')) return; // let the button act
     const k = e.key.toLowerCase();
     const acts = {
       ' ': toggle, k: toggle, arrowleft: () => skip(-5), arrowright: () => skip(5), j: () => skip(-SKIP), l: () => skip(SKIP),
-      m: () => { v.muted = !v.muted; }, f: toggleFullscreen, home: () => seekTo(0),
+      m: () => { v.muted = !v.muted; syncVolume(); }, f: toggleFullscreen, home: () => seekTo(0), end: () => seekTo(duration()),
     };
-    if (e.target && e.target.id === 'vp-scrub' && (k.startsWith('arrow') || k === 'home' || k === 'end')) return; // the scrubber handles its own
+    if (tgt && tgt.id === 'vp-scrub' && (k.startsWith('arrow') || k === 'home' || k === 'end')) return; // the scrubber handles its own
     if (acts[k]) { e.preventDefault(); acts[k](); wake(); }
   }
 
@@ -368,7 +394,8 @@
         $('vp-load-text').textContent = 'Getting video ready\u2026';
         $('vp-load').setAttribute('aria-valuenow', String(Math.round(f * 100)));
       }, () => S !== mine || mine.cancelled, ac ? ac.signal : undefined);
-      if (S !== mine) { src.revoke(); return; }
+      if (!src) throw new Error('Video source unavailable.');
+      if (S !== mine) { if (typeof src.revoke === 'function') src.revoke(); return; }
       mine.src = src;
       mine.loading = false;
       if (vpBar) vpBar.inert = false;
@@ -403,7 +430,7 @@
     try { v.pause(); } catch (e) { /* closing anyway */ }
     v.removeAttribute('src');
     try { v.load(); } catch (e) { /* closing anyway */ }
-    if (src) src.revoke();
+    if (src && typeof src.revoke === 'function') src.revoke();
     const d = root.document;
     if (d.fullscreenElement || d.webkitFullscreenElement) { try { const ex = (d.exitFullscreen || d.webkitExitFullscreen).call(d); if (ex && ex.catch) ex.catch(() => {}); } catch (e) { /* ignore */ } }
     if (v.webkitDisplayingFullscreen && v.webkitExitFullscreen) { try { v.webkitExitFullscreen(); } catch (e) { /* ignore */ } }

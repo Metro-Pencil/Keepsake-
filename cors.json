@@ -1,10 +1,31 @@
 {
   "CORSRules": [
     {
-      "AllowedOrigins": ["https://YOUR-NAME.github.io"],
-      "AllowedMethods": ["GET", "PUT", "DELETE"],
-      "AllowedHeaders": ["authorization", "content-type", "if-match", "if-none-match", "range", "x-amz-content-sha256", "x-amz-date"],
-      "ExposeHeaders": ["ETag", "Date"],
+      "AllowedOrigins": [
+        "https://YOUR-NAME.github.io"
+      ],
+      "AllowedMethods": [
+        "GET",
+        "HEAD",
+        "PUT",
+        "DELETE"
+      ],
+      "AllowedHeaders": [
+        "authorization",
+        "content-type",
+        "if-match",
+        "if-none-match",
+        "range",
+        "x-amz-content-sha256",
+        "x-amz-date"
+      ],
+      "ExposeHeaders": [
+        "ETag",
+        "Date",
+        "Content-Length",
+        "Content-Range",
+        "Accept-Ranges"
+      ],
       "MaxAgeSeconds": 3600
     }
   ]

@@ -221,15 +221,15 @@
     if (mime) info.t = mime;
     const iv = x.iv !== undefined ? x.iv : (prev && prev.iv);
     if (iv) info.iv = iv;
-    const keyB64 = x.keyB64 !== undefined ? x.keyB64 : (prev && prev.keyB64);
-    if (keyB64) info.keyB64 = keyB64;
+    // Never persist raw encryption keys (keyB64) in IndexedDB metadata records (MED-001).
+    delete info.keyB64;
     if (x.pinned || (prev && prev.pinned)) info.pinned = true;
     const write = (value) => run([INFO, BLOB], 'readwrite', (tx) => {
       tx.objectStore(BLOB).put({ id, bytes: value });
       tx.objectStore(INFO).put(info);
     });
     const evictForSpace = async (needBytes) => {
-      const all = ((await req(INFO, 'getAll')) || []).filter((i) => !i.pinned && !i.pending && !isKeyRecord(i) && i.id !== id);
+      const all = ((await req(INFO, 'getAll')) || []).filter((i) => !i.pinned && !i.pending && !isKeyRecord(i) && !heldBases.has(baseOf(i.name)) && i.id !== id);
       if (!all.length) return 0;
       all.sort((a, b) => a.used - b.used);
       const drop = [];
@@ -312,22 +312,33 @@
 
   async function saveNoteKey(noteId, keyB64) {
     if (!noteId || !keyB64) return;
+    // Keep per-note media keys strictly in volatile memory (never persist plaintext keys to IndexedDB).
     noteKeys.set(noteId, keyB64);
-    try {
-      await run(INFO, 'readwrite', (tx) => {
-        tx.objectStore(INFO).put({ id: keyRecordId(noteId), noteId, name: '_key', size: 0, used: Date.now(), pending: false, kind: 'key', keyB64 });
-      });
-    } catch (e) { /* best-effort persistence */ }
   }
 
   async function loadNoteKey(noteId) {
-    let keyB64 = noteKeys.get(noteId) || null;
-    if (keyB64) return keyB64;
+    return noteKeys.get(noteId) || null;
+  }
+
+  async function clearSessionKeys() {
+    noteKeys.clear();
     try {
-      const rec = await req(INFO, 'get', keyRecordId(noteId));
-      if (rec && rec.keyB64) { noteKeys.set(noteId, rec.keyB64); return rec.keyB64; }
-    } catch (e) { /* best-effort */ }
-    return null;
+      const all = (await req(INFO, 'getAll')) || [];
+      const legacyKeys = all.filter((i) => isKeyRecord(i) || i.keyB64);
+      if (legacyKeys.length) {
+        await run(INFO, 'readwrite', (tx) => {
+          const st = tx.objectStore(INFO);
+          for (const rec of legacyKeys) {
+            if (isKeyRecord(rec)) st.delete(rec.id);
+            else {
+              const cleaned = { ...rec };
+              delete cleaned.keyB64;
+              st.put(cleaned);
+            }
+          }
+        });
+      }
+    } catch (e) {}
   }
 
   async function markSynced(noteId, name) {
@@ -369,7 +380,7 @@
   // Full-res HD photos evict oldest-first so recently viewed photos stay cached without hitting browser limits,
   // while tiny thumbnails stay warm for instant grid rendering. Pending uploads and pinned offline copies are never dropped.
   async function evict() {
-    const all = ((await req(INFO, 'getAll')) || []).filter((i) => !i.pinned && !isKeyRecord(i));
+    const all = ((await req(INFO, 'getAll')) || []).filter((i) => !i.pinned && !isKeyRecord(i) && !heldBases.has(baseOf(i.name)));
     const trim = (items, cap) => {
       let total = items.reduce((n, i) => n + (i.size || 0), 0);
       const drop = [];
@@ -655,7 +666,7 @@
     delete out._lazyMediaKey;
     out.images = [];
     let prepared = 0;
-    const prepTotal = images.filter((s) => parseDataURL(s)).length + audioIds.length;
+    const prepTotal = images.filter((s) => parseDataURL(s)).length + audioIds.filter((id) => parseDataURL(audio[id].data)).length;
     const tick = () => { prepared++; if (onPrepare) onPrepare(prepared, prepTotal); };
     for (const s of images) {
       if (parseDataURL(s)) {
@@ -1069,7 +1080,7 @@
     const o = opts || {};
     const sizes = o.sizes || {};
     const wanted = (names || []).filter((n) => NAME_RE.test(n));
-    if (!wanted.length) return 0;
+    if (!wanted.length) return { uploaded: 0, yielded: false };
 
     let remote = null;
     try { remote = new Map((await list(noteId)).map((i) => [i.name, i.size])); }
@@ -1154,7 +1165,7 @@
       if (vr && vr.yielded) return { uploaded: uploadedCount + (vr.uploaded || 0), yielded: true };
     }
     if (todo.length || todoParts.length) scheduleEvict();
-    return todo.length + todoParts.length;
+    return { uploaded: uploadedCount + todoParts.length, yielded: false };
   }
 
   // Sends video parts one at a time. A part is only counted as done once a listing of the bucket shows it there at
@@ -1170,17 +1181,18 @@
     for (let round = 0; round < VERIFY_ROUNDS && queue.length; round++) {
       const failed = [];
       let batch = [];
+      let verifyInFlight = null;
       const check = async () => {
         if (!batch.length) return;
+        const snapshot = batch.splice(0, batch.length);
         const here = new Map((await list(noteId)).map((i) => [i.name, i.size]));
-        for (const info of batch) {
+        for (const info of snapshot) {
           if (here.get(info.name) === info.size) {
             await markSynced(noteId, info.name);
             if (o.onFileDone) o.onFileDone({ name: info.name, kind: 'video', size: info.size, index: sent, count: total });
             sent++;
           } else failed.push(info);
         }
-        batch = [];
       };
       const VIDEO_PART_CONCURRENCY = 6;
       let nextIdx = 0;
@@ -1205,6 +1217,10 @@
               if (o.onFileProgress) o.onFileProgress({ name: info.name, kind: 'video', loaded, total: tot || bytes.length });
             });
             batch.push(info);
+            if (batch.length >= VERIFY_EVERY && !verifyInFlight) {
+              verifyInFlight = check().finally(() => { verifyInFlight = null; });
+              await verifyInFlight;
+            }
           } catch (e) {
             if (!firstErr) firstErr = e;
             return;
@@ -1274,7 +1290,8 @@
       if (isPartName(item.name) || haveNames.has(item.name)) continue;
       if (used + item.size > cacheCap) return;
       const bytes = await downloadBytes(noteId, item.name);
-      await cachePut(noteId, item.name, bytes, false);
+      const sha = await sha256Hex(bytes);
+      await cachePut(noteId, item.name, bytes, false, { kind: isThumbName(item.name) ? 'thumb' : '', sha });
       used += bytes.length;
     }
   }
@@ -1313,6 +1330,11 @@
       bundle._videoNote = 'This note has ' + Math.round(vbytes / 1048576) + ' MB of video in Backblaze, kept as ' + videoItems.length + ' parts under media/' + noteId + '/ (each part is named <video>.<part number>). They are not included here.';
       items = items.filter((i) => !isPartName(i.name));
     }
+    // Exclude derivable .th thumbnails from export bundles so they don't bloat exports or hit the 50 MB cap.
+    items = items.filter((i) => !isThumbName(i.name));
+    if (bundle && bundle.content && typeof bundle.content.html === 'string' && /<ks-file\b/i.test(bundle.content.html)) {
+      bundle._filesNote = 'This note contains attached Files/Folders stored under files/ in Backblaze; export them separately from the Files viewer.';
+    }
     const filterNames = activeNames || o.activeNames;
     if (filterNames) {
       const validNames = new Set(filterNames);
@@ -1346,7 +1368,7 @@
     REF_PREFIX, NAME_RE, MAX_ITEM_BYTES, CACHE_CAP_BYTES, PHOTO_CACHE_CAP_BYTES, VIDEO_CACHE_CAP_BYTES,
     available, enabled,
     isRef, refName, isThumbName, loadOne, loadThumb, inflateLazy, externalize, inflate, uploadPending, pendingKinds, describe, reconcile, dropNote,
-    prefetchNote, attachToBundle, cacheBytesUsed,
+    prefetchNote, attachToBundle, cacheBytesUsed, clearSessionKeys,
     sweepOrphans, noteKey,
     hold(base) { heldBases.add(base); }, release(base) { heldBases.delete(base); },
     // What video.js builds on: the local store of parts and the plumbing around it.

@@ -70,7 +70,7 @@
       dur: num(raw.dur, 86400 * 2),
       w: Math.floor(num(raw.w, 16384)),
       h: Math.floor(num(raw.h, 16384)),
-      size: Math.floor(num(raw.size, MAX_VIDEO_BYTES * 2)),
+      size: Math.floor(num(raw.size, MAX_VIDEO_BYTES)),
       cs: CHUNK_BYTES,
       parts,
       enc,
@@ -321,7 +321,8 @@
         lastMove = Date.now();
       };
 
-      const cleanup = () => {
+      let metaTimer = 0;
+      const cleanup = () => { clearTimeout(metaTimer);
         cancelAnimationFrame(raf); clearInterval(tick);
         doc.removeEventListener('visibilitychange', onVisibility);
         v.removeEventListener('waiting', onWaiting);
@@ -355,8 +356,14 @@
       v.addEventListener('waiting', onWaiting);
       v.addEventListener('playing', onPlaying);
 
-      v.onerror = () => fail(userError('This browser couldn\u2019t play that video to compress it.'));
+      metaTimer = setTimeout(() => {
+        fail(userError('Timed out reading video metadata \u2014 try again, or keep the original.'));
+      }, 15000);
+      const cancelErr = () => Object.assign(new Error('Cancelled'), { cancelled: true });
+      v.onerror = () => { clearTimeout(metaTimer); fail(userError('This browser couldn\u2019t play that video to compress it.')); };
       v.onloadedmetadata = async () => {
+        clearTimeout(metaTimer);
+        if (o.shouldStop && o.shouldStop()) { fail(cancelErr()); return; }
         try {
           // Sound: the video's audio goes into the recording, and nowhere else - nothing plays aloud meanwhile.
           const AC = root.AudioContext || root.webkitAudioContext;
@@ -398,9 +405,10 @@
           rec.onstop = async () => {
             if (settled) return;
             settled = true;
+            const actualDur = (isFinite(v.currentTime) && v.currentTime > 0) ? v.currentTime : info.dur;
             cleanup();
             let blob = new root.Blob(chunks, { type: mime.split(';')[0] });
-            blob = await fixWebmDuration(blob, info.dur);
+            blob = await fixWebmDuration(blob, actualDur);
             blob.ksWidth = out.w;
             blob.ksHeight = out.h;
             resolve(blob);
@@ -422,11 +430,12 @@
             });
           }
           if (settled) return;
+          if (o.shouldStop && o.shouldStop()) { fail(cancelErr()); return; }
           if (v.readyState >= 2) ctx.drawImage(v, 0, 0, out.w, out.h);
           rec.start(1000);
           paint();
           tick = setInterval(() => {
-            if (o.shouldStop && o.shouldStop()) { fail({ cancelled: true, message: 'Cancelled' }); return; }
+            if (o.shouldStop && o.shouldStop()) { fail(cancelErr()); return; }
             if (o.onProgress) o.onProgress(Math.min(1, v.currentTime / info.dur));
             if (v.currentTime !== lastTime) { lastTime = v.currentTime; lastMove = Date.now(); }
             else if (!doc.hidden && !v.paused && Date.now() - lastMove > 25000) fail(userError('Compressing got stuck \u2014 try again, or keep the original.'));
@@ -531,7 +540,6 @@
           if (plain.length !== v.parts[i].n || (v.parts[i].h && (await st.sha256Hex(plain)) !== v.parts[i].h)) {
             throw userError('A part of a video is damaged \u2014 the note can\u2019t be locked safely.');
           }
-          await st.cachePut(noteId, name, new root.Blob([plain]), false, { kind: 'video', sha: v.parts[i].h || '' }).catch(() => {});
         }
         const e = await st.encryptBytes(c.key, plain);
         const sha = await st.sha256Hex(e.bytes);
@@ -657,6 +665,45 @@
         if (o.onProgress) o.onProgress(done, total, bytesDone, totalBytes);
       }
     }
+    const useOpfs = totalBytes > 256 * 1024 * 1024 && root.navigator && root.navigator.storage && typeof root.navigator.storage.getDirectory === 'function';
+    if (useOpfs) {
+      let opfsDir = null;
+      let tmpName = null;
+      let writable = null;
+      try {
+        opfsDir = await root.navigator.storage.getDirectory();
+        tmpName = 'ks-vid-' + v.base + '-' + Date.now() + '.tmp';
+        const fh = await opfsDir.getFileHandle(tmpName, { create: true });
+        writable = await fh.createWritable();
+        for (let i = 0; i < total; i++) {
+          if (isAborted()) throw cancelErr();
+          const partBlob = await loadPart(i);
+          await writable.write(partBlob);
+          done++; bytesDone += v.parts[i].n;
+          if (o.onProgress) o.onProgress(done, total, bytesDone, totalBytes);
+        }
+        await writable.close();
+        writable = null;
+        const file = await fh.getFile();
+        const blob = file.type === v.t ? file : file.slice(0, file.size, v.t);
+        const url = root.URL.createObjectURL(blob);
+        return {
+          url,
+          blob,
+          revoke() {
+            root.URL.revokeObjectURL(url);
+            if (opfsDir && tmpName) opfsDir.removeEntry(tmpName).catch(() => {});
+          },
+        };
+      } catch (e) {
+        if (writable) { try { await writable.abort(); } catch {} }
+        if (opfsDir && tmpName) opfsDir.removeEntry(tmpName).catch(() => {});
+        throw e;
+      } finally {
+        if (cancelPoll) clearInterval(cancelPoll);
+        if (o.signal && o.signal.removeEventListener) o.signal.removeEventListener('abort', abortNow);
+      }
+    }
     try {
       await Promise.all([worker(), worker(), worker()]);
     } finally {
@@ -681,7 +728,8 @@
     const st = store();
     const v = sanitize(entry);
     if (!v) throw userError('This video looks damaged.');
-    const infos = new Map((await st.infoForNote(noteId)).filter((i) => i.name.startsWith(v.base + '.')).map((i) => [i.name, i]));
+    const partRe = new RegExp('^' + v.base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\.\\d{5}$');
+    const infos = new Map((await st.infoForNote(noteId)).filter((i) => partRe.test(i.name)).map((i) => [i.name, i]));
     let remote = null;
     try { remote = new Map((await st.list(noteId)).map((i) => [i.name, i.size])); } catch (e) { remote = null; }
     const parts = v.parts.map((p, i) => {
@@ -731,7 +779,7 @@
   }
 
   root.KSVideo = {
-    CHUNK_BYTES, MAX_VIDEO_BYTES, PRESETS, partName, newVideoId, storedBytes, VIDEO_ID_RE,
+    CHUNK_BYTES, MAX_VIDEO_BYTES, PRESETS, partName, newVideoId, storedBytes, outputSize, VIDEO_ID_RE,
     sanitize, sanitizeMap, canCompress, probe, estimate, compress, ingest, prepare, open, status, discard, inspect, repair,
     hold(base) { root.KSMedia.hold(base); }, release(base) { root.KSMedia.release(base); },
     _test: { fixWebmDuration, outputSize, videoBitrate, pickMime },

@@ -193,12 +193,52 @@
     }
   }
 
-  async function clearCache() {
+  async function clearNativeCache() {
+    if (!isNative()) return;
     try {
+      if (typeof root.KSNative.fsClear === 'function') {
+        await root.KSNative.fsClear('files');
+      } else {
+        const allInfo = (await idbRun(INFO_STORE, 'readonly', (tx) => tx.objectStore(INFO_STORE).getAll())) || [];
+        for (const it of allInfo) {
+          if (it && it.id) await root.KSNative.fsDelete('files', it.id).catch(() => {});
+        }
+      }
+    } catch (e) {}
+  }
+
+  async function purgeLockedEnvelopes() {
+    const ids = Array.from(lockedEnvelopes.keys());
+    for (const [id, rec] of itemsById.entries()) {
+      if (rec && rec._encMode === 'note') {
+        itemsById.delete(id);
+        if (!ids.includes(id)) ids.push(id);
+      }
+    }
+    lockedEnvelopes.clear();
+    if (ids.length) {
+      await metaDeleteMany(ids).catch(() => {});
+      const cacheKeys = [];
+      for (const id of ids) cacheKeys.push('file:' + id, 'thumb:' + id);
+      await blobCacheDeleteKeys(cacheKeys).catch(() => {});
+    }
+  }
+
+  async function clearCache(opts) {
+    const o = opts || {};
+    try {
+      await clearNativeCache();
       await idbRun([BLOB_STORE, INFO_STORE], 'readwrite', (tx) => {
         tx.objectStore(BLOB_STORE).clear();
         tx.objectStore(INFO_STORE).clear();
       });
+      if (o.includeMeta) {
+        itemsById.clear();
+        lockedEnvelopes.clear();
+        await idbRun(META_STORE, 'readwrite', (tx) => {
+          tx.objectStore(META_STORE).clear();
+        });
+      }
     } catch (e) {}
   }
 
@@ -335,7 +375,11 @@
   const partKey = (id, idx) => DATA_PREFIX + id + '.' + String(idx).padStart(5, '0');
   const thumbKeyFor = (id) => THUMB_PREFIX + id + '.jpg';
 
-  function isNoteLockedNow() {
+  function isNoteLockedNow(noteId) {
+    if (noteId && typeof root.isNoteLockedById === 'function') {
+      const byId = root.isNoteLockedById(noteId);
+      if (typeof byId === 'boolean') return byId;
+    }
     return typeof root.isCurrentNoteLocked === 'function' && !!root.isCurrentNoteLocked();
   }
 
@@ -454,10 +498,55 @@
     return list;
   }
 
+  const LS_PENDING_DELETES = 'ks_files_pending_deletes_v1';
+  function getPendingDeletes() {
+    try { return new Set(JSON.parse(root.localStorage.getItem(LS_PENDING_DELETES) || '[]')); } catch (e) { return new Set(); }
+  }
+  function savePendingDeletes(set) {
+    try {
+      const arr = Array.from(set);
+      if (arr.length) root.localStorage.setItem(LS_PENDING_DELETES, JSON.stringify(arr));
+      else root.localStorage.removeItem(LS_PENDING_DELETES);
+    } catch (e) {}
+  }
+
+  async function flushPendingDeletes() {
+    if (!b2Ready() || !root.navigator.onLine) return;
+    const pending = getPendingDeletes();
+    if (!pending.size) return;
+    const B = root.KSB2;
+    const done = [];
+    for (const id of pending) {
+      try {
+        await B.deleteObject(metaKey(id)).catch(() => {});
+        await B.deleteObject(thumbKeyFor(id)).catch(() => {});
+        const parts = await B.listAll(DATA_PREFIX + id + '.').catch(() => []);
+        for (const p of (parts || [])) await B.deleteObject(p.key).catch(() => {});
+        done.push(id);
+      } catch (e) {}
+    }
+    if (done.length) {
+      for (const id of done) pending.delete(id);
+      savePendingDeletes(pending);
+    }
+  }
+
   async function syncMetaFromB2() {
     if (!b2Ready() || !root.navigator.onLine) return false;
     try {
+      await flushPendingDeletes();
       const B = root.KSB2;
+      // Push any offline-created local metadata records before pruning stale IDs (FIL-011).
+      for (const rec of itemsById.values()) {
+        if (rec && rec._pendingUpload) {
+          try {
+            delete rec._pendingUpload;
+            await saveMetaToB2(rec);
+          } catch (e) {
+            rec._pendingUpload = true;
+          }
+        }
+      }
       const listed = await B.listAll(META_PREFIX);
       const remoteIds = new Set();
       const toFetch = [];
@@ -501,11 +590,12 @@
         await metaPutMany(toStore);
       }
       const staleIds = [];
-      for (const id of itemsById.keys()) {
-        if (!remoteIds.has(id)) staleIds.push(id);
+      for (const [id, rec] of itemsById.entries()) {
+        if (!remoteIds.has(id) && !(rec && rec._pendingUpload)) staleIds.push(id);
       }
       for (const id of lockedEnvelopes.keys()) {
-        if (!remoteIds.has(id) && !staleIds.includes(id)) staleIds.push(id);
+        const rec = itemsById.get(id);
+        if (!remoteIds.has(id) && !(rec && rec._pendingUpload) && !staleIds.includes(id)) staleIds.push(id);
       }
       if (staleIds.length) {
         for (const id of staleIds) {
@@ -533,14 +623,20 @@
   }
 
   async function saveMetaToB2(rec) {
-    const useNoteEnc = rec._encMode === 'note' || (!rec._encMode && isNoteLockedNow() && !!rec.noteId);
+    const useNoteEnc = rec._encMode === 'note' || (!rec._encMode && isNoteLockedNow(rec.noteId) && !!rec.noteId);
     const ctx = await getCryptoContext(rec.noteId, useNoteEnc);
+    if (useNoteEnc && ctx.mode !== 'note') {
+      throw new Error('Refusing to store locked-note file metadata without note encryption.');
+    }
     rec._encMode = ctx.mode;
+    const onlineNow = b2Ready() && root.navigator.onLine;
+    if (!onlineNow) rec._pendingUpload = true;
     itemsById.set(rec.id, rec);
 
     const cleanRec = { ...rec };
     delete cleanRec._syncStamp;
     delete cleanRec._encMode;
+    delete cleanRec._pendingUpload;
 
     const encPayload = await root.KSB2.crypto.encryptJson(cleanRec, ctx.key);
     const envelope = {
@@ -548,16 +644,18 @@
       v: 2,
       enc: ctx.mode,
       ...(ctx.mode === 'note' ? { noteId: rec.noteId } : {}),
+      ...(rec._pendingUpload ? { _pendingUpload: true } : {}),
       iv: encPayload.iv,
       ct: encPayload.ct,
     };
     if (ctx.mode === 'note') lockedEnvelopes.set(rec.id, envelope);
     await metaPut(envelope);
 
-    if (b2Ready() && root.navigator.onLine) {
+    if (onlineNow) {
       const bytes = new TextEncoder().encode(JSON.stringify(envelope));
       const sha = await root.KSB2.sha256Hex(bytes);
       await root.KSB2.putBytes(metaKey(rec.id), bytes, sha);
+      delete rec._pendingUpload;
     }
   }
 
@@ -572,7 +670,7 @@
       noteId: noteId || null,
       createdAt: now,
       updatedAt: now,
-      _encMode: (isNoteLockedNow() && noteId) ? 'note' : 'bucket',
+      _encMode: (isNoteLockedNow(noteId) && noteId) ? 'note' : 'bucket',
     };
     await saveMetaToB2(rec);
     return rec;
@@ -590,16 +688,20 @@
     return created.id;
   }
 
-  function findExistingFile(name, size, parentId) {
+  function findExistingFile(name, size, parentId, noteId, lastModified) {
     const pid = parentId || null;
+    const nid = noteId || null;
     const targetSize = Number(size || 0);
+    const targetLm = Number(lastModified || 0);
     for (const r of itemsById.values()) {
       if (
         r &&
         r.type === 'file' &&
         (r.parentId || null) === pid &&
+        (r.noteId || null) === nid &&
         r.name === name &&
         Number(r.size || 0) === targetSize &&
+        (!targetLm || !r.lastModified || Number(r.lastModified) === targetLm) &&
         Array.isArray(r.parts) &&
         r.parts.length > 0
       ) {
@@ -609,13 +711,26 @@
     return null;
   }
 
+  function buildChildrenMap() {
+    const byParent = new Map();
+    for (const r of itemsById.values()) {
+      const pid = r.parentId || null;
+      let arr = byParent.get(pid);
+      if (!arr) { arr = []; byParent.set(pid, arr); }
+      arr.push(r);
+    }
+    return byParent;
+  }
+
   function folderStats(folderId) {
     let files = 0;
     let folders = 0;
     let bytes = 0;
+    const byParent = buildChildrenMap();
     const walk = (fid) => {
-      for (const r of itemsById.values()) {
-        if (r.parentId !== fid) continue;
+      const kids = byParent.get(fid);
+      if (!kids) return;
+      for (const r of kids) {
         if (r.type === 'folder') {
           folders++;
           walk(r.id);
@@ -671,8 +786,16 @@
       }
     }
     const ids = tree.map((r) => r.id);
+    if (!b2Ready() || !root.navigator.onLine) {
+      const pending = getPendingDeletes();
+      for (const rid of ids) pending.add(rid);
+      savePendingDeletes(pending);
+    }
     await metaDeleteMany(ids);
-    for (const rid of ids) itemsById.delete(rid);
+    for (const rid of ids) {
+      itemsById.delete(rid);
+      lockedEnvelopes.delete(rid);
+    }
     await blobCacheDeleteKeys(cacheKeys);
   }
 
@@ -884,6 +1007,8 @@
 
     // Immediately create inline placeholders in the note body with instant Cancel buttons
     const filePlaceholders = new Map();
+    const cancelledFiles = new WeakSet();
+    const fileAbortControllers = new WeakMap();
     let folderPh = null;
     if (isInNote) {
       if (preserveFolders) {
@@ -899,13 +1024,20 @@
         });
       } else {
         for (const f of files) {
+          const fileAc = typeof AbortController === 'function' ? new AbortController() : null;
+          if (fileAc) fileAbortControllers.set(f, fileAc);
           const ph = onCreatePlaceholderCb({
             noteId,
             kind: 'file',
             name: f.name,
             status: `Waiting… (${fmtBytes(f.size)})`,
             pct: 0,
-            onCancel: cancelUpload,
+            onCancel: () => {
+              cancelledFiles.add(f);
+              if (fileAc) { try { fileAc.abort(); } catch (_) {} }
+              const p = filePlaceholders.get(f);
+              if (p) p.remove();
+            },
           });
           filePlaceholders.set(f, ph);
         }
@@ -963,7 +1095,7 @@
       let doneFiles = 0;
       for (let idx = 0; idx < totalFiles; idx++) {
         const f = files[idx];
-        const existing = findExistingFile(f.name, f.size, parentIds[idx]);
+        const existing = findExistingFile(f.name, f.size, parentIds[idx], noteId, f.lastModified);
         if (existing) {
           skippedCount++;
           doneFiles++;
@@ -1165,24 +1297,59 @@
     const B = root.KSB2;
     const parts = Array.isArray(rec.parts) ? rec.parts : [];
     const decKey = parts.some((p) => p && p.iv) ? await getDecryptKeyForRec(rec) : null;
-    const blobs = [];
-    let gotBytes = 0;
     const total = Math.max(1, rec.size || 1);
-    for (const p of parts) {
-      let bytes = await B.getBytes(p.key);
-      if (!bytes || (p.n > 0 && bytes.byteLength !== p.n)) throw new Error('Missing or truncated chunk for ' + rec.name);
-      if (p.h && typeof B.sha256Hex === 'function') {
-        const gotHash = await B.sha256Hex(bytes);
-        if (gotHash !== p.h) throw new Error('Integrity check failed for ' + rec.name);
+    const mime = guessMime(rec.name, rec.mime);
+    const useOpfs = total > 256 * 1024 * 1024 && root.navigator && root.navigator.storage && typeof root.navigator.storage.getDirectory === 'function';
+    let full;
+    let gotBytes = 0;
+    if (useOpfs) {
+      let opfsDir = null;
+      let tmpName = null;
+      let writable = null;
+      try {
+        opfsDir = await root.navigator.storage.getDirectory();
+        tmpName = 'ks-file-' + rec.id + '-' + Date.now() + '.tmp';
+        const fh = await opfsDir.getFileHandle(tmpName, { create: true });
+        writable = await fh.createWritable();
+        for (const p of parts) {
+          let bytes = await B.getBytes(p.key);
+          if (!bytes || (p.n > 0 && bytes.byteLength !== p.n)) throw new Error('Missing or truncated chunk for ' + rec.name);
+          if (p.h && typeof B.sha256Hex === 'function') {
+            const gotHash = await B.sha256Hex(bytes);
+            if (gotHash !== p.h) throw new Error('Integrity check failed for ' + rec.name);
+          }
+          if (p.iv && B.crypto) bytes = await B.crypto.decryptBytes(p.iv, bytes, decKey);
+          await writable.write(bytes);
+          gotBytes += bytes.byteLength;
+          if (onProgress) onProgress(Math.min(1, gotBytes / total));
+        }
+        await writable.close();
+        writable = null;
+        const file = await fh.getFile();
+        full = file.type === mime ? file : file.slice(0, file.size, mime);
+      } catch (e) {
+        if (writable) { try { await writable.abort(); } catch (_) {} }
+        if (opfsDir && tmpName) opfsDir.removeEntry(tmpName).catch(() => {});
+        throw e;
       }
-      if (p.iv && B.crypto) {
-        bytes = await B.crypto.decryptBytes(p.iv, bytes, decKey);
+    } else {
+      const blobs = [];
+      for (const p of parts) {
+        let bytes = await B.getBytes(p.key);
+        if (!bytes || (p.n > 0 && bytes.byteLength !== p.n)) throw new Error('Missing or truncated chunk for ' + rec.name);
+        if (p.h && typeof B.sha256Hex === 'function') {
+          const gotHash = await B.sha256Hex(bytes);
+          if (gotHash !== p.h) throw new Error('Integrity check failed for ' + rec.name);
+        }
+        if (p.iv && B.crypto) {
+          bytes = await B.crypto.decryptBytes(p.iv, bytes, decKey);
+        }
+        blobs.push(new Blob([bytes]));
+        gotBytes += bytes.byteLength;
+        if (onProgress) onProgress(Math.min(1, gotBytes / total));
       }
-      blobs.push(new Blob([bytes]));
-      gotBytes += bytes.byteLength;
-      if (onProgress) onProgress(Math.min(1, gotBytes / total));
+      full = new Blob(blobs, { type: mime });
     }
-    const full = new Blob(blobs, { type: guessMime(rec.name, rec.mime) });
     if (!isLockedRec && (full.size <= 120 * 1024 * 1024 || isNative())) {
       await blobCachePut('file:' + rec.id, full, 'file');
     }
@@ -1264,7 +1431,7 @@
             const nm = card.querySelector('.ks-fc-name');
             if (nm) nm.textContent = updated.name;
           });
-          if (typeof onDeleteFromNoteCb === 'function') onDeleteFromNoteCb(cur.id);
+          if (typeof root.scheduleNoteSave === 'function') root.scheduleNoteSave();
           if (browserCurrentFolderId) renderFolderBrowser();
         }
       };
@@ -1420,11 +1587,11 @@
     const rootRec = itemsById.get(rootFolderId);
     if (!rootRec) return sections;
 
+    const byParent = buildChildrenMap();
     const walk = (fid, relParts, isRoot) => {
       const directImages = [];
       const childFolders = [];
-      for (const r of itemsById.values()) {
-        if (r.parentId !== fid) continue;
+      for (const r of (byParent.get(fid) || [])) {
         if (r.type === 'folder') {
           childFolders.push(r);
         } else {
@@ -1817,6 +1984,8 @@
               : `Delete "${rec.name}"?`;
             if (!root.confirm(msg)) return;
             await deleteTree(id);
+            doc().querySelectorAll(`ks-file[data-id="${CSS.escape(id)}"]`).forEach((card) => card.remove());
+            if (typeof onDeleteFromNoteCb === 'function') onDeleteFromNoteCb(id);
             renderFolderBrowser();
           }
           return;
@@ -1966,6 +2135,36 @@
       for (const id of roots) await deleteTree(id).catch(() => {});
     },
     clearCache,
+    clearNativeCache,
+    purgeLockedEnvelopes,
+    sweepOrphanDataParts: async function () {
+      if (!b2Ready() || !root.navigator.onLine) return 0;
+      const B = root.KSB2;
+      const cutoff = Date.now() - 60 * 60 * 1000;
+      let removed = 0;
+      try {
+        const objs = await B.listAll(DATA_PREFIX);
+        for (const o of (objs || [])) {
+          const m = /^files\/data\/([a-f0-9]+)\.\d+$/.exec(o.key || '');
+          if (!m) continue;
+          if (itemsById.has(m[1]) || lockedEnvelopes.has(m[1])) continue;
+          if (o.modified && o.modified > cutoff) continue;
+          await B.deleteObject(o.key).catch(() => {});
+          removed++;
+        }
+      } catch (e) {}
+      return removed;
+    },
+    prefetchForOffline: async function (opts) {
+      const o = opts || {};
+      await syncMetaFromB2().catch(() => {});
+      for (const rec of itemsById.values()) {
+        if (o.shouldStop && o.shouldStop()) return;
+        if (!rec || rec.type !== 'file' || rec._encMode === 'note') continue;
+        if ((rec.size || 0) > 25 * 1024 * 1024 && !isNative()) continue;
+        try { await downloadFileBlob(rec); } catch (e) {}
+      }
+    },
     closeDB,
     getItem: (id) => itemsById.get(id) || null,
     folderStats,

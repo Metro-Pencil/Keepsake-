@@ -4,8 +4,17 @@
 // stuck on an old cached version forever. See the "Force refresh" button
 // in Settings for a manual way out of that if a deploy forgets to.
 const CACHE_PREFIX = 'keepsake-shell-';
-const CACHE_NAME = CACHE_PREFIX + 'v61';
-const DECODER_CACHE = 'keepsake-audio-codecs-v1';
+const CACHE_NAME = CACHE_PREFIX + 'v62';
+const DECODER_CACHE_PREFIX = 'keepsake-audio-codecs-';
+const DECODER_CACHE = DECODER_CACHE_PREFIX + 'v2';
+const DECODER_CACHE_MAX_ENTRIES = 20;
+const ALLOWED_CDN_PREFIXES = [
+  'https://cdn.jsdelivr.net/npm/@audio/amr-decode@1.0.0',
+  'https://cdn.jsdelivr.net/npm/@breezystack/lamejs@1.2.7',
+  'https://esm.sh/@audio/amr-decode@1.0.0',
+  'https://esm.sh/@breezystack/lamejs@1.2.7',
+];
+
 const CRITICAL_FILES = [
   './',
   './index.html',
@@ -35,6 +44,25 @@ const OPTIONAL_FILES = [
   './font-serif-700.woff2',
 ];
 
+function isAllowedDecoderUrl(href) {
+  return ALLOWED_CDN_PREFIXES.some((prefix) => href.startsWith(prefix));
+}
+
+async function trimCache(cache, maxEntries) {
+  try {
+    const keys = await cache.keys();
+    if (keys.length > maxEntries) {
+      await Promise.all(keys.slice(0, keys.length - maxEntries).map((k) => cache.delete(k)));
+    }
+  } catch {}
+}
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
+});
+
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then(async (cache) => {
@@ -48,7 +76,12 @@ self.addEventListener('install', (event) => {
           .then((response) => { if (response.ok) return cache.put(url, response); })
           .catch(() => {})
       ));
-      await self.skipWaiting();
+      // Only activate immediately on fresh install (no active tabs) to avoid
+      // mid-session version skew; active sessions opt in via SKIP_WAITING.
+      const activeClients = await self.clients.matchAll({ type: 'window' });
+      if (activeClients.length === 0) {
+        await self.skipWaiting();
+      }
     })
   );
 });
@@ -57,7 +90,14 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
       // Only delete Keepsake's own old caches so sibling apps on the same GitHub Pages origin stay intact.
-      .then((keys) => Promise.all(keys.filter((k) => k.startsWith(CACHE_PREFIX) && k !== CACHE_NAME).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(
+        keys
+          .filter((k) =>
+            (k.startsWith(CACHE_PREFIX) && k !== CACHE_NAME) ||
+            (k.startsWith(DECODER_CACHE_PREFIX) && k !== DECODER_CACHE)
+          )
+          .map((k) => caches.delete(k))
+      ))
       .then(() => self.clients.claim())
   );
 });
@@ -65,16 +105,20 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
-  // Cache the on-demand AMR-WB/AMR-NB WASM decoder module so .awb/.amr clips play offline too.
-  if (url.origin === 'https://cdn.jsdelivr.net' || url.origin === 'https://esm.sh') {
+  // Cache allowlisted on-demand AMR-WB/AMR-NB/MP3 decoder modules so clips play offline too.
+  if (isAllowedDecoderUrl(url.href)) {
     event.respondWith(
       caches.open(DECODER_CACHE).then((cache) =>
         cache.match(event.request).then((cached) => {
           if (cached) return cached;
           return fetch(event.request).then((res) => {
-            if (res && res.ok) cache.put(event.request, res.clone()).catch(() => {});
+            if (res && res.ok) {
+              cache.put(event.request, res.clone())
+                .then(() => trimCache(cache, DECODER_CACHE_MAX_ENTRIES))
+                .catch(() => {});
+            }
             return res;
-          });
+          }).catch(() => new Response('Decoder unavailable offline', { status: 503, statusText: 'Offline' }));
         })
       )
     );

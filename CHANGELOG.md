@@ -1,3 +1,31 @@
+## v1.20.2 — Comprehensive Security, Logic, Offline & UI Fix Release
+
+- **Critical & Data-Loss Fixes:**
+  - Fixed `ReferenceError: editingMeta is not defined` crash in `maybeOfferDraftRestore()` (`app.js`).
+  - Fixed locked-note file encryption mode checks (`isNoteLockedById`) and prevented locked-note file metadata from falling back to bucket-key mode (`files.js`).
+  - Stopped persisting plaintext per-note media encryption keys (`keyB64`) in IndexedDB (`media.js`); keys remain in volatile session memory only.
+  - Fixed incomplete remote wipe (`DEV-002` / `DEV-005`): `runPendingWipe()` now unconditionally clears Backblaze `appKey`/config, GitHub Deployer secrets, localStorage/sessionStorage secrets, and Android native cached files even if the tab closes during the 3-second telemetry window.
+  - Added OPFS streaming assembly for large videos and files (`> 256 MB`) to prevent RAM OOM crashes (`video.js`, `files.js`).
+  - Fixed `reEncrypt()` writing plaintext video chunks back to IndexedDB when locking a note (`video.js`).
+  - Enforced the v1.4.3 zero-plaintext-draft invariant across lock removal and `flushBeforeLeave()` (`app.js`), and prevented locked note titles from appearing in the recoverable-draft banner.
+- **Device Security & Multi-Tab Fixes:**
+  - `showLock()` now immediately halts active video/audio playback and clears decrypted editor DOM behind the lock overlay (`devices.js`, `app.js`).
+  - `replaceMasterKey()` no longer aborts on a single corrupted device inbox (`devices.js`).
+  - `appendLog()` quarantines corrupted monthly logs instead of wedging logging for the rest of the month (`devices.js`).
+  - `logoutMaster()` restores last non-master device policy instead of temporarily enabling normal notes (`devices.js`).
+  - `commitAccess()` purges cached locked-note file envelopes when locked-note access is revoked (`devices.js`, `files.js`).
+  - Fixed same-millisecond command timestamp handling in `judge()` and strengthened `createMaster()` race detection (`devices.js`).
+- **Files, Offline, Media, Player, Audio & Deployer Fixes:**
+  - Fixed File Viewer rename erroneously firing delete callback; synced Folder Browser deletes to `<ks-file>` cards; scoped deduplication to `noteId` + `lastModified`; preserved offline-created metadata and queued offline deletes across `syncMetaFromB2()`; added per-file cancel and O(N) folder stats (`files.js`).
+  - Fixed `KSOffline.deleteAll()` to clear locked session keys, file metadata, and native cache; added `KSFiles` offline prefetch; replaced permanent range-request disable with 5-minute TTL + SHA-256 verification; stopped double-counting `.th` thumbnails (`offline.js`).
+  - Respected `heldBases` during cache eviction, wired `VERIFY_EVERY` incremental video-part verification, normalized `uploadPending()` return shape, fixed `prepTotal` overcounting, added `kind`/`sha` to `prefetchNote()`, and excluded `.th` thumbnails from export bundles (`media.js`).
+  - Fixed `Voice.unlocking` wedge on AMR failure, `openDuplicateFinder()` cross-note guard, `openConfirm()` double-click & async error handling, `KSPlayer` modal keyboard hijack, touch double-tap fullscreen conflict, and AMR worker timeout/termination/ISO-BMFF bounds (`app.js`, `player.js`, `amr.js`).
+  - Moved GitHub PAT to `sessionStorage`, expanded deployer sanity checks to all 18 core files, preferred native unzip with ZIP64/bounds/path-traversal guards, handled retired file deletions, and tracked all matching Actions runs (`deploy.js`).
+- **PWA, CSS, CSP & Docs Fixes:**
+  - Raised `.update-popup` z-index above editor/modals, removed localhost dev origins from production CSP, fixed `100dvh` overlay conflict, `button:disabled` cursor, font weights, hardcoded hex colors, dual loading animations, and iOS bottom safe-area inset (`index.html`).
+  - Scoped Service Worker CDN caching to exact allowlisted decoder modules with eviction and offline fallback; switched SW activation to opt-in `SKIP_WAITING` (`sw.js`, `app.js`).
+  - Updated `cors.json` (`HEAD` + `Content-Length`/`Content-Range`/`Accept-Ranges`) and `README.md` to match current architecture.
+
 ## v1.20.1 — Fix Locked-Note Folder & File Upload (`atob` Error)
 - **Locked-note encryption key fix**: Fixed `files.js` passing the `{ keyB64, key }` object returned by `KSMedia.noteKey()` into `atob()` instead of using its `CryptoKey`, which threw `Failed to execute 'atob' on 'Window'` when uploading folders/files or unlocking encrypted file metadata inside locked notes.
 - **Base64 & key import hardening**: Hardened `b2.js` `bytesFromB64()` (base64url & padding normalization) and `importRawKeyB64()` (accepts `CryptoKey` or `{ key, keyB64 }` directly).

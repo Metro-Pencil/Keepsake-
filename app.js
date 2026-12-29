@@ -677,14 +677,24 @@ async function idbGet(db, store, key) { return (await idbRequest(db, store, 'get
 async function idbGetAll(db, store) { return (await idbRequest(db, store, 'getAll')) || []; }
 async function idbGetAllKeys(db, store) { return (await idbRequest(db, store, 'getAllKeys')) || []; }
 
-// A draft is written about once a second while you type. Photos and audio can add up to 150 MB, and
+// A draft is written about once a second while you type. Photos and audio can add up to 1 GB, and
 // IndexedDB can only replace a record whole - so they live in a second record of their own
 // ("<id>#media") that is rewritten only when the photos/audio themselves change. Typing then rewrites
 // a few kilobytes, not the whole note's media.
 const DRAFT_MEDIA_SUFFIX = '#media';
-const CURRENT_SESSION_ID = (typeof crypto !== 'undefined' && crypto.randomUUID)
-  ? crypto.randomUUID()
-  : (Date.now().toString(36) + '-' + Math.random().toString(36).slice(2));
+function safeRandomUUID() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const b = new Uint8Array(16);
+    crypto.getRandomValues(b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    const h = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+    return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`;
+  }
+  return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+}
+const CURRENT_SESSION_ID = safeRandomUUID();
 const draftMediaSigs = new Map(); // note id -> signature of the media last written
 const draftGen = new Map();       // note id -> monotonic generation to prevent save/clear races
 let activeDraftBannerId = null;   // note id currently displayed in #draft-banner
@@ -3368,20 +3378,23 @@ async function downloadVideo(id) {
       fileHandle = null; // fall back to <a download>
     }
   }
+  let openedSrc = null;
   try {
-    let blob = KSPlayer.isOpen() ? KSPlayer.currentBlob() : null;
+    let blob = (window.KSPlayer && KSPlayer.isOpen()) ? KSPlayer.currentBlob() : null;
     if (!blob) {
       syncBarSet('Getting video ready \u00b7 0%', 0);
-      const src = await KSVideo.open(editingNoteId, v, {
+      openedSrc = await KSVideo.open(editingNoteId, v, {
         onProgress: (d, t, b, bt) => syncBarSet(`Getting video ready \u00b7 ${d} of ${t} parts`, bt ? b / bt : d / t),
       });
-      blob = src.blob; src.revoke();
+      blob = openedSrc && openedSrc.blob;
+      if (!blob) throw new Error('Video blob unavailable');
       syncBarHideSoon(300);
     }
     if (fileHandle) {
       const writable = await fileHandle.createWritable();
       await writable.write(blob);
       await writable.close();
+      if (openedSrc && typeof openedSrc.revoke === 'function') openedSrc.revoke();
       toast('Saved');
       return;
     }
@@ -3391,8 +3404,13 @@ async function downloadVideo(id) {
     const a = document.createElement('a');
     a.href = url; a.download = filename;
     document.body.appendChild(a); a.click(); a.remove();
+    if (openedSrc && typeof openedSrc.revoke === 'function') {
+      const srcRef = openedSrc;
+      setTimeout(() => { try { srcRef.revoke(); } catch (_) {} }, 60000);
+    }
     toast('Download started');
   } catch (e) {
+    if (openedSrc && typeof openedSrc.revoke === 'function') { try { openedSrc.revoke(); } catch (_) {} }
     syncBarHideSoon(300);
     toast(e && e.userMessage ? e.message : 'Couldn\u2019t download this video');
   }
@@ -3430,7 +3448,7 @@ async function compressSavedVideo(id) {
         if (!out || out.size >= KSVideo.storedBytes(v) * 0.98) { vprepClose(); toast('Kept the original \u2014 compressing wouldn\u2019t have made it smaller'); return; }
         if (!editorShowing(noteId) || !editorVideos[id]) { vprepClose(); return; }
         const nk = lockIsActive() || v.enc ? await KSMedia.noteKey(noteId, true) : null;
-        const outSizeFn = KSVideo.outputSize || (KSVideo._test && KSVideo._test.outputSize);
+        const outSizeFn = KSVideo.outputSize || (KSVideo._test && KSVideo.outputSize);
         const outDim = outSizeFn ? outSizeFn({ ok: true, dur: v.dur, w: v.w, h: v.h }, preset) : { w: v.w, h: v.h };
         const entry = await KSVideo.ingest(out, { name: v.name, type: out.type, dur: v.dur, w: out.ksWidth || outDim.w, h: out.ksHeight || outDim.h, poster: v.poster, mode: 'compressed' }, {
           noteId, enc: nk,
@@ -3652,7 +3670,7 @@ async function addOneVideo(item, mode, index, count, noteId, batch) {
 
     const nk = await KSMedia.noteKey(noteId, true);
     const base = usedMode === 'compressed' ? 0.9 : 0;
-    const outSizeFn = KSVideo.outputSize || (KSVideo._test && KSVideo._test.outputSize);
+    const outSizeFn = KSVideo.outputSize || (KSVideo._test && KSVideo.outputSize);
     const outDim = (usedMode === 'compressed' && outSizeFn) ? outSizeFn(info, preset) : { w: info.w, h: info.h };
     const entry = await KSVideo.ingest(source, {
       name: file.name, type: usedMode === 'compressed' ? source.type : (file.type || guessVideoType(file.name)),
@@ -3702,7 +3720,7 @@ async function sweepVideoOrphans() {
     const known = new Set((await getAllCachedNotes()).map((c) => c.id));
     (await getOutboxIds()).forEach((id) => known.add(id));
     (await listLocalDraftIds()).forEach((id) => known.add(id));
-    if (editingNoteId) known.add(editingNoteId);
+    if (editingNoteId && editorOpen()) known.add(editingNoteId);
     await KSMedia.sweepOrphans(known);
   } catch (e) { /* housekeeping only */ }
 }
@@ -4303,8 +4321,18 @@ async function ksAppendFileCardToClosedNote(targetNoteId, rec, stats) {
       _lazyMediaKey: cached.content._lazyMediaKey || null,
       createdAt: meta.createdAt || cached.content.createdAt || Date.now(),
       updatedAt: Date.now(),
-      baseRev: meta.rev,
-      baseUpdatedAt: meta.updatedAt,
+      baseRev: (() => {
+        const st = syncStateByNote.get(targetNoteId);
+        const sRev = st && Number.isFinite(st.lastServerRev) ? st.lastServerRev : null;
+        const mRev = Number.isFinite(meta.rev) ? meta.rev : null;
+        return (mRev != null && sRev != null) ? Math.max(mRev, sRev) : (sRev != null ? sRev : mRev);
+      })(),
+      baseUpdatedAt: (() => {
+        const st = syncStateByNote.get(targetNoteId);
+        const sUpd = st && Number.isFinite(st.lastServerUpdatedAt) ? st.lastServerUpdatedAt : null;
+        const mUpd = Number.isFinite(meta.updatedAt) ? meta.updatedAt : null;
+        return (mUpd != null && sUpd != null) ? Math.max(mUpd, sUpd) : (sUpd != null ? sUpd : mUpd);
+      })(),
       lock: null,
     };
     runSync(targetNoteId, snapshot);
@@ -4391,8 +4419,9 @@ function setEditorContent(content) {
   ksHydrateDateHeaders(bodyEl);
   if (window.KSFiles && typeof KSFiles.hydrateInNote === 'function') {
     if (typeof KSFiles.unlockNoteFiles === 'function' && editingNoteId) {
-      KSFiles.unlockNoteFiles(editingNoteId).then(() => {
-        if (bodyEl.isConnected) KSFiles.hydrateInNote(bodyEl, editingNoteId);
+      const targetNoteId = editingNoteId;
+      KSFiles.unlockNoteFiles(targetNoteId).then(() => {
+        if (bodyEl.isConnected && editingNoteId === targetNoteId) KSFiles.hydrateInNote(bodyEl, targetNoteId);
       }).catch(() => {});
     }
     KSFiles.hydrateInNote(bodyEl, editingNoteId);
@@ -4410,7 +4439,7 @@ function openEditorWithContent(meta, content, opts) {
   // then PUTs to this same id, which is what makes them all idempotent:
   // there's no "create" request that a double-tap or a network retry
   // could ever fire twice into two different notes.
-  editingNoteId = isExisting ? meta.id : crypto.randomUUID();
+  editingNoteId = isExisting ? meta.id : safeRandomUUID();
   const prevSyncState = isExisting ? syncStateByNote.get(meta.id) : null;
   const metaRev = isExisting && Number.isFinite(meta.rev) ? meta.rev : null;
   const stateRev = prevSyncState && Number.isFinite(prevSyncState.lastServerRev) ? prevSyncState.lastServerRev : null;
@@ -4503,7 +4532,7 @@ async function maybeOfferDraftRestore(noteId, serverContent) {
         _lazyMediaKey: editorMediaKey || draft._lazyMediaKey || null,
       };
       runAllowingMediaRemoval(() => setEditorContent(mergedDraft));
-      ksEnsureDateSectionsOnOpen(document.getElementById('editor-body'), editingMeta);
+      ksEnsureDateSectionsOnOpen(document.getElementById('editor-body'), editingCreatedAt, !!(editingNoteId && notesCache.some((m) => m.id === editingNoteId)));
       Object.values(editorVideos).forEach((v) => { if (window.KSMedia && v && v.base) KSMedia.hold(v.base); });
       onEditorContentChanged();
       toast('Draft restored');
@@ -4567,33 +4596,39 @@ function captureSnapshot() {
 
 // Only clips that are still in the text get saved — a clip you deleted (or
 // undid) doesn't linger in the note's data.
-function snapshotAudio(html) {
-  const out = {};
+function snapshotMediaFromHtml(html) {
+  const audio = {};
+  const videos = {};
   const doc = new DOMParser().parseFromString('<!doctype html><body>' + String(html || ''), 'text/html');
   doc.body.querySelectorAll('ks-audio[data-id]').forEach((el) => {
     const id = el.getAttribute('data-id');
-    if (id && editorAudio[id]) out[id] = editorAudio[id];
+    if (id && editorAudio[id]) audio[id] = editorAudio[id];
   });
-  return out;
-}
-
-// Same for videos: only those whose card is still in the text are saved.
-function snapshotVideos(html) {
-  const out = {};
-  const doc = new DOMParser().parseFromString('<!doctype html><body>' + String(html || ''), 'text/html');
   doc.body.querySelectorAll('ks-video[data-id]').forEach((el) => {
     const id = el.getAttribute('data-id');
-    if (id && editorVideos[id]) out[id] = editorVideos[id];
+    if (id && editorVideos[id]) videos[id] = editorVideos[id];
   });
-  return out;
+  return { audio, videos };
 }
 
+function snapshotAudio(html) { return snapshotMediaFromHtml(html).audio; }
+function snapshotVideos(html) { return snapshotMediaFromHtml(html).videos; }
+
 // Same, for the local-draft safety net.
+function isPersistedLocked(noteId) {
+  if (!noteId) return false;
+  const meta = notesCache.find((m) => m.id === noteId);
+  return !!(meta && meta.lockType && meta.lockType !== 'none');
+}
+
 function saveDraftNow(noteId) {
+  // Never write plaintext drafts for currently locked notes OR notes still locked on the server (APP2-003 / REG-011).
+  if (lockIsActive() || isPersistedLocked(noteId)) return;
   const html = sanitizeHTML(ksStripEmptyTopDateSection(document.getElementById('editor-body').innerHTML));
   const imageIds = photoIdsInBody();
+  const media = snapshotMediaFromHtml(html);
   saveLocalDraft(noteId, document.getElementById('editor-title').value, htmlToText(html),
-    imageIds.map((id) => editorPhotos[id]), imageIds, html, inkGetData(), snapshotAudio(html), snapshotVideos(html),
+    imageIds.map((id) => editorPhotos[id]), imageIds, html, inkGetData(), media.audio, media.videos,
     editorMediaManifest);
 }
 
@@ -5459,10 +5494,18 @@ function openConfirm(title, message, onYes, yesLabel = 'Delete', calm = false, o
   // Only things that throw something away get the red button; "Restore" is not one of them.
   freshYes.className = 'btn ' + (calm ? 'btn-primary' : 'btn-danger');
   yesBtn.parentNode.replaceChild(freshYes, yesBtn);
+  let confirmFired = false;
   freshYes.addEventListener('click', async () => {
+    if (confirmFired) return;
+    confirmFired = true;
+    freshYes.disabled = true;
     confirmCancelHandler = null;
     hide('overlay-confirm');
-    await onYes();
+    try {
+      await onYes();
+    } catch (e) {
+      toast((e && e.message) ? e.message : 'Action failed');
+    }
   });
   show('overlay-confirm');
 }
@@ -5540,7 +5583,7 @@ function openSettings() {
   document.getElementById('settings-b2-appkey').value = c.appKey();
   setB2Status('', '');
   fillClockLine();
-  document.getElementById('settings-version').textContent = window.KEEPSAKE_VERSION || '1.19.3';
+  document.getElementById('settings-version').textContent = window.KEEPSAKE_VERSION || '1.20.2';
   fillQualitySettings();
   show('overlay-settings');
   renderStorageSection();
@@ -5573,38 +5616,31 @@ function setB2Status(text, kind) {
 // sw.js itself changed byte-for-byte — a deploy that only touches
 // index.html/app.js can otherwise leave people stuck on an old cached shell
 // indefinitely. This button is the manual escape hatch for that.
-async function forceRefresh() {
-  const btn = document.getElementById('btn-force-refresh');
-  btn.disabled = true;
-  btn.textContent = 'Refreshing…';
+async function clearShellAndReload(btnEl) {
+  if (btnEl) { btnEl.disabled = true; btnEl.textContent = 'Refreshing\u2026'; }
   try {
     if ('serviceWorker' in navigator) {
       const reg = await navigator.serviceWorker.getRegistration('./');
+      if (reg && reg.waiting) {
+        try { reg.waiting.postMessage({ type: 'SKIP_WAITING' }); } catch (_) {}
+      }
       if (reg) await reg.unregister();
     }
     if (window.caches) {
       const keys = await caches.keys();
       await Promise.all(keys.filter((k) => k.startsWith('keepsake-shell-')).map((k) => caches.delete(k)));
     }
-    // The two steps above only clear the Service Worker's own Cache
-    // Storage — a separate layer from the browser's plain HTTP cache,
-    // which can still serve an old app.js with no network request at
-    // all. Re-fetching every shell file with `cache: 'reload'` forces a
-    // real round trip and overwrites that HTTP cache entry, so the
-    // reload below loads current code, not just an updated version
-    // number in index.html.
     await Promise.all(FORCE_REFRESH_SHELL_FILES.map((f) =>
       fetch(f, { cache: 'reload' }).catch(() => {})
     ));
-  } catch (e) {
-    // best-effort — fall through to reload regardless
-  }
-  // Cache-bust the navigation itself so the browser's own HTTP cache can't
-  // hand back a stale index.html either, now that no service worker is
-  // left to intercept the request.
+  } catch (e) { /* best-effort — fall through to reload */ }
   const url = new URL(location.href);
-  url.searchParams.set('_r', Date.now());
+  url.searchParams.set('_r', String(Date.now()));
   location.replace(url.toString());
+}
+
+async function forceRefresh() {
+  return clearShellAndReload(document.getElementById('btn-force-refresh'));
 }
 
 async function saveSettings() {
@@ -7183,6 +7219,8 @@ function voicePlay() {
       if (Voice.playing) voicePlay();
       else voiceChanged();
     }).catch((e) => {
+      Voice.unlocking = false;
+      try { el.muted = false; } catch (_) {}
       if (Voice.key !== key) return;
       Voice.playing = false;
       voiceChanged();
@@ -7476,8 +7514,10 @@ function clipFileName(id) {
 }
 
 async function downloadClip(id) {
+  const targetNoteId = editingNoteId;
   try {
     if (isLazyClipPending(id)) await prioritizeAudioClip(id, { autoplay: false });
+    if (!editorShowing(targetNoteId)) return;
     const url = audioUrlSync(id);
     if (!url) throw new Error('missing');
     const a = document.createElement('a');
@@ -7493,7 +7533,7 @@ async function downloadClip(id) {
 }
 
 function deleteClip(id) {
-  document.querySelectorAll(`#editor-body ks-audio[data-id="${id}"]`).forEach((el) => el.remove());
+  document.querySelectorAll(`#editor-body ks-audio[data-id="${CSS.escape(id)}"]`).forEach((el) => el.remove());
   voiceStopIf('clip:' + id);
   lazyAudioBlobs.delete(id);
   audioLoadFailed.delete(id);
@@ -7600,8 +7640,11 @@ async function compressSavedClip(id) {
         voiceStopIf('clip:' + id);
         const old = audioUrls.get(id);
         if (old) { URL.revokeObjectURL(old); audioUrls.delete(id); }
+        lazyAudioBlobs.delete(id);
         const oldDec = decodedAmrUrls.get(id);
         if (oldDec) { URL.revokeObjectURL(oldDec); decodedAmrUrls.delete(id); }
+        const bodyEl = document.getElementById('editor-body');
+        if (bodyEl) hydrateAudioChips(bodyEl);
         updateSizeMeter();
         onEditorContentChanged();
         syncBarSuccess(`Compressed: ${formatBytes(before)} \u2192 ${formatBytes(after)}`);
@@ -7890,6 +7933,11 @@ async function attachAudioFiles(files) {
             }
           }
         } catch (e) {
+          if (isAmr) {
+            toast(e && e.decoderLoadFailed
+              ? 'Connect once to load the MP3 converter for AMR/AWB audio.'
+              : 'Could not convert AMR clip to MP3 — attached original file.');
+          }
           if (mode === 'compressed') keptOriginal++;
         }
       }
@@ -8686,7 +8734,7 @@ function inkPointerDown(e) {
 }
 
 function inkPointerMove(e) {
-  if (!e.isPrimary) return;
+  if (!Ink.mode || !e.isPrimary) return;
   if (Ink.tool === 'eraser') {
     if (Ink.gestureBefore) for (const ev of inkEvents(e)) inkEraseAt(inkPoint(ev));
     return;
@@ -8862,6 +8910,13 @@ async function checkForRecoverableDrafts() {
     return;
   }
 
+  const cachedLockMeta = notesCache.find((m) => m.id === id) || null;
+  if (cachedLockMeta && cachedLockMeta.lockType && cachedLockMeta.lockType !== 'none') {
+    await clearLocalDraft(id).catch(() => {});
+    activeDraftBannerId = null;
+    if (banner) banner.classList.add('hidden');
+    return;
+  }
   activeDraftBannerId = id;
   const label = draft.title ? `"${draft.title}"` : 'a note';
   document.getElementById('draft-banner-text').textContent =
@@ -9016,7 +9071,7 @@ function init() {
   setupRichText();
   setupMedia();
   setupInk();
-  document.getElementById('version-badge').textContent = 'v' + (window.KEEPSAKE_VERSION || '1.19.3');
+  document.getElementById('version-badge').textContent = 'v' + (window.KEEPSAKE_VERSION || '1.20.2');
 
   // Connectivity: react the moment the browser notices, and keep retrying
   // on a timer since navigator.onLine can't see a connection that's up but
@@ -9037,13 +9092,17 @@ function init() {
       return snapshotKey(captureSnapshot()) !== lastAutosavedJSON;
     } catch (e) { return false; }
   };
+  let lastFlushAt = 0;
   const flushBeforeLeave = () => {
+    const nowTs = Date.now();
+    if (nowTs - lastFlushAt < 400) return;
+    lastFlushAt = nowTs;
     if (editorOpen()) {
-      if (noteHasContent() && !lockIsActive()) saveDraftNow(editingNoteId);
+      if (noteHasContent() && !lockIsActive() && !isPersistedLocked(editingNoteId)) saveDraftNow(editingNoteId);
       triggerAutosave();
     }
     for (const [id, st] of syncStateByNote.entries()) {
-      if (st && st.queued && (!st.queued.lock || st.queued.lock.type === 'none')) {
+      if (st && st.queued && (!st.queued.lock || st.queued.lock.type === 'none') && !isPersistedLocked(id)) {
         saveSnapshotAsDraft(id, st.queued);
       }
     }
@@ -9114,6 +9173,26 @@ function init() {
     navigator.serviceWorker.register('sw.js').catch(() => { /* offline shell is a nice-to-have */ });
   }
   window.isCurrentNoteLocked = () => lockIsActive();
+  window.isNoteLockedById = (noteId) => {
+    if (!noteId) return lockIsActive();
+    if (noteId === editingNoteId && editorOpen()) return lockIsActive();
+    return isPersistedLocked(noteId);
+  };
+  window.scheduleNoteSave = () => { if (editorOpen()) onEditorContentChanged(); };
+  window.addEventListener('ks-device-locked', () => {
+    try { voiceStop(); } catch (_) {}
+    try { stopAutosaveTimers(); } catch (_) {}
+    try { setDrawMode(false); } catch (_) {}
+    try { hide('overlay-editor'); } catch (_) {}
+    try {
+      const b = document.getElementById('editor-body');
+      const t = document.getElementById('editor-title');
+      if (b) b.innerHTML = '';
+      if (t) t.value = '';
+    } catch (_) {}
+    currentUnlockCreds = null;
+    try { if (window.KSMedia && typeof KSMedia.clearSessionKeys === 'function') KSMedia.clearSessionKeys(); } catch (_) {}
+  });
   if (window.KSFiles && typeof KSFiles.init === 'function') {
     KSFiles.init({
       getCurrentNoteId: () => editingNoteId,
@@ -9261,6 +9340,7 @@ function dHashDistance(a, b) {
 }
 
 let dupesScanToken = 0;
+let dupesScanNoteId = null;
 let dupesSelectedIds = new Set();
 
 function closeDuplicateFinder() {
@@ -9290,6 +9370,7 @@ async function openDuplicateFinder() {
 
   hide('overlay-size');
   const myToken = ++dupesScanToken;
+  dupesScanNoteId = noteId;
   dupesSelectedIds = new Set();
 
   const prog = document.getElementById('dupes-prog');
@@ -9552,22 +9633,7 @@ async function checkForAppUpdate(force) {
 }
 
 async function applyAppUpdate() {
-  const btn = document.getElementById('btn-update-now');
-  if (btn) { btn.disabled = true; btn.textContent = 'Refreshing\u2026'; }
-  try {
-    if ('serviceWorker' in navigator) {
-      const reg = await navigator.serviceWorker.getRegistration('./');
-      if (reg) await reg.unregister();
-    }
-    if (window.caches) {
-      const keys = await caches.keys();
-      await Promise.all(keys.filter((k) => k.startsWith('keepsake-shell-')).map((k) => caches.delete(k)));
-    }
-    await Promise.all(FORCE_REFRESH_SHELL_FILES.map((u) => fetch(u, { cache: 'reload' }).catch(() => {})));
-  } catch (e) { /* proceed to reload */ }
-  const url = new URL(location.href);
-  url.searchParams.set('_r', String(Date.now()));
-  location.replace(url.toString());
+  return clearShellAndReload(document.getElementById('btn-update-now'));
 }
 
 function setupVersionChecker() {
