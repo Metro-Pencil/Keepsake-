@@ -1,3 +1,24 @@
+## v1.19.8 — Fix One-Click Repo Deployer CSP & Built-In Native Unzip
+- **Fixed deployer hang on "Loading JSZip & unzipping…"**: `index.html`'s Content-Security-Policy previously blocked `cdnjs.cloudflare.com` (preventing JSZip from loading) and omitted `https://api.github.com` from `connect-src`. Updated CSP to allow `https://api.github.com`, switched JSZip fallback to `cdn.jsdelivr.net` with a 12-second timeout, and added a zero-dependency native `DecompressionStream('deflate-raw')` ZIP extractor inside `deploy.js` so archives unzip instantly without any CDN.
+
+## v1.19.7 — Resumable Crash-Safe Folder Uploads & Subfolder-Grouped Photo Grids
+- **Resumable & crash-safe folder uploads**: Root folders are now linked to the note immediately at upload start so any files completed before a crash, restart, or cancellation remain safely saved in Backblaze B2 and visible in the note. Re-uploading the same folder syncs remote metadata, compares existing files by subfolder path, filename, and size, skips everything already uploaded, and uploads only the missing files.
+- **Subfolder-grouped normal photo grids**: Folders containing images now render their photos directly in the note (and in the Folder Browser) using the exact same responsive square `.photo-tile` grid as normal note photos, neatly separated into scrollable sections per subfolder with lazy `IntersectionObserver` thumbnail loading.
+
+## v1.19.6 — Live Upload Speed Everywhere & Screen Wake Lock During Uploads
+- **Live upload speed for every upload**: Added unified upload-byte telemetry (`KSUploadTelemetry`) directly inside `b2.js` (`putBytesOnce` and `s3` PUT/POST) and fixed parallel `jobReporter` progress tracking across all 6 concurrent workers in `app.js`, so every upload—including small note-text saves, photos, audio clips, videos, single files, and folder batches—immediately displays live `KB/s` or `MB/s` speed in the sync bar, editor activity bar, and inline cards.
+- **Screen Wake Lock during all uploads**: Upgraded `KeepAwake` (`navigator.wakeLock.request('screen')`) to stay active across *every* upload type (note saves, media, video, files, and folders), auto-reacquire on `visibilitychange`, `focus`, `pageshow`, OS drop, or 15-second heartbeat while any upload is running, show a subtle `Screen kept on` indicator, and release only once all uploads have completely finished.
+
+## v1.19.5 — 6x Parallel High-Throughput Uploads & Instant Cancel Button
+- **Max-speed parallel uploads**: Large file uploads in `files.js` now upload **6 chunks concurrently** (48 MB in flight) and skip redundant per-chunk HEAD verification stalls (relying on Backblaze B2's native `x-amz-content-sha256` verification), with live MB/s throughput shown on every card and progress bar. Multi-file/folder batches upload up to 3 files simultaneously.
+- **6x faster photo, audio & video uploads**: `media.js` now uploads photos, audio clips, and video segments 6-at-a-time in parallel instead of 1-at-a-time sequentially.
+- **Instant Cancel (×) button**: Added `AbortSignal` XHR abort support in `b2.js` and wired one-tap Cancel (×) buttons onto every active upload card, the editor top activity bar, and the folder browser upload bar—aborting active transfers immediately and cleaning up partial chunks in the background.
+
+## v1.19.4 — Instant Note Open with Lazy Per-Item Audio Loading & Tap-to-Prioritize
+- **Instant note opening on heavy audio notes**: `media.js` (`inflateLazy`) no longer blocks opening a note while downloading and base64-encoding every audio clip sequentially. Notes now open immediately and show a per-item loading spinner on each clip as it streams in (2 concurrent background downloads).
+- **Tap-to-prioritize**: Tapping any loading audio chip immediately jumps it to the front in a dedicated priority slot and auto-plays it as soon as it finishes loading. Tapping a loading photo tile also prioritizes its thumbnail.
+- **Zero false-dirty saves & lower RAM**: Lazy audio clips stay referenced as `ks-media:<name>` in memory and stream via native `Blob` URLs rather than base64 strings.
+
 # Changelog
 
 All notable changes to this project are recorded here, following

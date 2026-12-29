@@ -6,7 +6,7 @@
   const LS_BRANCH = 'ks_gh_branch_v1';
   const LS_PAT = 'ks_gh_pat_v1';
   const LS_JOB = 'ks_deploy_job_v1';
-  const JSZIP_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js';
+  const JSZIP_CDN = 'https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js';
   let pollTimer = null;
 
   function escapeHtml(s) {
@@ -68,19 +68,111 @@
   function ensureJSZip() {
     if (typeof window.JSZip !== 'undefined') return Promise.resolve(window.JSZip);
     return new Promise((resolve, reject) => {
-      const existing = document.querySelector('script[data-ks-jszip]');
-      if (existing) {
-        existing.addEventListener('load', () => resolve(window.JSZip), { once: true });
-        existing.addEventListener('error', () => reject(new Error('Could not load JSZip from CDN')), { once: true });
-        return;
-      }
+      const stale = document.querySelector('script[data-ks-jszip]');
+      if (stale) stale.remove();
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error('Timed out loading JSZip from CDN'));
+      }, 12000);
+      const done = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        fn(val);
+      };
       const s = document.createElement('script');
       s.src = JSZIP_CDN;
       s.setAttribute('data-ks-jszip', '1');
-      s.onload = () => (typeof window.JSZip !== 'undefined' ? resolve(window.JSZip) : reject(new Error('JSZip failed to initialize')));
-      s.onerror = () => reject(new Error('Could not load JSZip (check internet connection)'));
+      s.onload = () => (typeof window.JSZip !== 'undefined' ? done(resolve, window.JSZip) : done(reject, new Error('JSZip failed to initialize')));
+      s.onerror = () => { s.remove(); done(reject, new Error('Could not load JSZip from CDN')); };
       document.head.appendChild(s);
     });
+  }
+
+  // Zero-dependency native ZIP extractor using DecompressionStream('deflate-raw').
+  // Eliminates any CDN or CSP dependency when unzipping Keepsake deploy archives.
+  async function unzipNative(file) {
+    const buf = new Uint8Array(await file.arrayBuffer());
+    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    // Find End of Central Directory (EOCD) signature 0x06054b50
+    let eocd = -1;
+    const minPos = Math.max(0, buf.length - 65557);
+    for (let i = buf.length - 22; i >= minPos; i--) {
+      if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+    }
+    if (eocd < 0) throw new Error('Invalid ZIP archive (missing central directory)');
+    const cdSize = dv.getUint32(eocd + 12, true);
+    const cdOffset = dv.getUint32(eocd + 16, true);
+    const dec = new TextDecoder('utf-8');
+    const entries = [];
+    let pos = cdOffset;
+    const end = cdOffset + cdSize;
+    while (pos < end) {
+      if (dv.getUint32(pos, true) !== 0x02014b50) break;
+      const method = dv.getUint16(pos + 10, true);
+      const compSize = dv.getUint32(pos + 20, true);
+      const nameLen = dv.getUint16(pos + 28, true);
+      const extraLen = dv.getUint16(pos + 30, true);
+      const commentLen = dv.getUint16(pos + 32, true);
+      const localOffset = dv.getUint32(pos + 42, true);
+      const relPath = dec.decode(buf.subarray(pos + 46, pos + 46 + nameLen));
+      pos += 46 + nameLen + extraLen + commentLen;
+      if (!relPath || relPath.endsWith('/')) continue;
+      if (relPath.startsWith('__MACOSX/') || relPath.includes('/.DS_Store') || relPath === '.DS_Store') continue;
+      if (dv.getUint32(localOffset, true) !== 0x04034b50) throw new Error('Corrupt ZIP entry: ' + relPath);
+      const lhNameLen = dv.getUint16(localOffset + 26, true);
+      const lhExtraLen = dv.getUint16(localOffset + 28, true);
+      const dataStart = localOffset + 30 + lhNameLen + lhExtraLen;
+      const compBytes = buf.subarray(dataStart, dataStart + compSize);
+      let bytes;
+      if (method === 0) {
+        bytes = compBytes.slice();
+      } else if (method === 8) {
+        if (typeof DecompressionStream !== 'function') throw new Error('Browser lacks DecompressionStream');
+        const ds = new DecompressionStream('deflate-raw');
+        const stream = new Blob([compBytes]).stream().pipeThrough(ds);
+        bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+      } else {
+        throw new Error('Unsupported ZIP compression method ' + method + ' in ' + relPath);
+      }
+      entries.push({ relPath, bytes });
+    }
+    return entries;
+  }
+
+  async function extractZipEntries(file) {
+    if (typeof window.JSZip !== 'undefined') {
+      const zip = await window.JSZip.loadAsync(file);
+      const list = [];
+      zip.forEach((relPath, entry) => {
+        if (entry.dir) return;
+        if (relPath.startsWith('__MACOSX/') || relPath.includes('/.DS_Store') || relPath === '.DS_Store') return;
+        list.push({ relPath, entry });
+      });
+      const out = [];
+      for (const item of list) {
+        out.push({ relPath: item.relPath, bytes: await item.entry.async('uint8array') });
+      }
+      return out;
+    }
+    if (typeof DecompressionStream === 'function') {
+      return await unzipNative(file);
+    }
+    const JSZipLib = await ensureJSZip();
+    const zip = await JSZipLib.loadAsync(file);
+    const list = [];
+    zip.forEach((relPath, entry) => {
+      if (entry.dir) return;
+      if (relPath.startsWith('__MACOSX/') || relPath.includes('/.DS_Store') || relPath === '.DS_Store') return;
+      list.push({ relPath, entry });
+    });
+    const out = [];
+    for (const item of list) {
+      out.push({ relPath: item.relPath, bytes: await item.entry.async('uint8array') });
+    }
+    return out;
   }
 
   // Resilient fetch with 3x exponential backoff for mobile TLS drops / GitHub secondary rate limits
@@ -287,7 +379,7 @@
       branch: cfg.branch,
       fileName: file.name,
       stage: 'working',
-      message: 'Loading JSZip & unzipping ' + file.name + '…',
+      message: 'Unzipping ' + file.name + '…',
       sanityChecks: [],
       commitSha: '',
       actionRun: null,
@@ -297,14 +389,7 @@
     renderDeployStatus(job);
 
     try {
-      const JSZipLib = await ensureJSZip();
-      const zip = await JSZipLib.loadAsync(file);
-      const rawEntries = [];
-      zip.forEach((relPath, entry) => {
-        if (entry.dir) return;
-        if (relPath.startsWith('__MACOSX/') || relPath.includes('/.DS_Store') || relPath === '.DS_Store') return;
-        rawEntries.push({ relPath, entry });
-      });
+      const rawEntries = await extractZipEntries(file);
       if (!rawEntries.length) throw new Error('Zip archive is empty');
 
       // Strip single top-level wrapper folder if present (except .github)
@@ -321,7 +406,7 @@
       for (const item of rawEntries) {
         const cleanPath = stripPrefix ? item.relPath.slice(stripPrefix.length) : item.relPath;
         if (!cleanPath) continue;
-        const bytes = await item.entry.async('uint8array');
+        const bytes = item.bytes;
         const text = isTextPath(cleanPath) ? new TextDecoder('utf-8').decode(bytes) : null;
         const gitSha = await gitBlobSha1Hex(bytes);
         files.push({ path: cleanPath, bytes, text, gitSha });

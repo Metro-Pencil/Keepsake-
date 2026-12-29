@@ -993,37 +993,18 @@
     return p;
   }
 
-  // Instant-open inflation: keeps photos as lightweight "ks-media:<name>" refs so notes with
-  // dozens/hundreds of photos (especially locked notes) open immediately and load photos only as
-  // they scroll into view. Audio clips (small, few) are still inflated upfront.
+  // Instant-open inflation: keeps BOTH photos and audio clips as lightweight "ks-media:<name>"
+  // refs so heavy notes (dozens of photos or 30+ MB of audio, especially locked notes) open
+  // immediately without blocking on downloads. Each item streams in on the editor with a per-item
+  // loading state, and tapping any loading item prioritizes it immediately.
   async function inflateLazy(noteId, content, opts) {
     if (content && content.mediaKey) await saveNoteKey(noteId, content.mediaKey);
     const manifest = content && content.media;
     if (!manifest || typeof manifest !== 'object') return content;
     const out = { ...content };
     const keyB64 = content.mediaKey || null;
-    // Inflate any audio clips immediately (usually 0-3 clips), leave photos lazy.
-    if (content.audio && Object.keys(content.audio).length) {
-      out.audio = {};
-      const idx = indexFor(noteId);
-      const sIdx = shaIndexFor(noteId);
-      for (const id of Object.keys(content.audio)) {
-        const clip = content.audio[id];
-        if (clip && isRef(clip.data)) {
-          const name = refName(clip.data);
-          const em = manifest[name];
-          const loaded = await loadOne(noteId, name, em, keyB64);
-          const bytes = new Uint8Array(await blobBytes(loaded.blob));
-          const url = await bytesToDataUrl(bytes, em.t);
-          const plainSha = await sha256Hex(bytes);
-          const entry = { name, t: em.t, n: em.n, h: em.h || '', iv: em.iv || null, enc: !!em.iv, keyB64: em.iv ? keyB64 : null, plainSha };
-          idx.set(url, entry);
-          sIdx.set(plainSha, entry);
-          out.audio[id] = { ...clip, data: url };
-        } else {
-          out.audio[id] = clip;
-        }
-      }
+    if (content.audio && typeof content.audio === 'object') {
+      out.audio = { ...content.audio };
     }
     out._lazyManifest = { ...manifest };
     out._lazyMediaKey = keyB64;
@@ -1125,24 +1106,41 @@
     if (o.onPlan) o.onPlan({ todo: todo.concat(todoParts).map((i) => ({ name: i.name, size: i.size, kind: i.kind || 'photo' })) });
 
     let uploadedCount = 0;
-    for (let i = 0; i < todo.length; i++) {
-      if (o.shouldYield && o.shouldYield()) return { uploaded: uploadedCount, yielded: true };
-      const info = todo[i];
-      const kind = info.kind || 'photo';
-      if (o.onFileStart) o.onFileStart({ name: info.name, kind, size: info.size, index: i, count: todo.length });
-      const bytes = await cacheGet(noteId, info.name);
-      if (!bytes) throw uploadError('A photo or clip waiting to upload is missing from this device.');
-      if (bytes.length !== info.size) throw uploadError('A photo or clip waiting to upload is damaged on this device (wrong size).');
-      const sha = await sha256Hex(bytes);
-      if (info.sha && info.sha !== sha) throw uploadError('A photo or clip waiting to upload is damaged on this device.');
-      await uploadBytes(noteId, info.name, bytes, sha, (loaded, total) => {
-        if (o.onFileProgress) o.onFileProgress({ name: info.name, kind, loaded, total: total || bytes.length });
-      });
-      await root.KSB2.verifyStored(root.KSB2.mediaKey(noteId, info.name), bytes.length);
-      await markSynced(noteId, info.name);
-      uploadedCount++;
-      if (o.onFileDone) o.onFileDone({ name: info.name, kind, size: info.size, index: i, count: todo.length });
-      if (o.shouldYield && o.shouldYield()) return { uploaded: uploadedCount, yielded: true };
+    if (todo.length) {
+      const MEDIA_UPLOAD_CONCURRENCY = 6;
+      let nextIdx = 0;
+      let yielded = false;
+      let firstErr = null;
+      const workers = Math.min(MEDIA_UPLOAD_CONCURRENCY, todo.length);
+      await Promise.all(Array.from({ length: workers }, async () => {
+        while (!firstErr && !yielded) {
+          if (o.shouldYield && o.shouldYield()) { yielded = true; return; }
+          const i = nextIdx++;
+          if (i >= todo.length) return;
+          const info = todo[i];
+          const kind = info.kind || 'photo';
+          if (o.onFileStart) o.onFileStart({ name: info.name, kind, size: info.size, index: i, count: todo.length });
+          try {
+            const bytes = await cacheGet(noteId, info.name);
+            if (!bytes) throw uploadError('A photo or clip waiting to upload is missing from this device.');
+            if (bytes.length !== info.size) throw uploadError('A photo or clip waiting to upload is damaged on this device (wrong size).');
+            const sha = await sha256Hex(bytes);
+            if (info.sha && info.sha !== sha) throw uploadError('A photo or clip waiting to upload is damaged on this device.');
+            await uploadBytes(noteId, info.name, bytes, sha, (loaded, total) => {
+              if (o.onFileProgress) o.onFileProgress({ name: info.name, kind, loaded, total: total || bytes.length });
+            });
+            await markSynced(noteId, info.name);
+            uploadedCount++;
+            if (o.onFileDone) o.onFileDone({ name: info.name, kind, size: info.size, index: uploadedCount - 1, count: todo.length });
+          } catch (e) {
+            if (!firstErr) firstErr = e;
+            return;
+          }
+          if (o.shouldYield && o.shouldYield()) { yielded = true; return; }
+        }
+      }));
+      if (firstErr) throw firstErr;
+      if (yielded) return { uploaded: uploadedCount, yielded: true };
     }
     if (todoParts.length) {
       const vr = await sendVideoParts(noteId, todoParts, o);
@@ -1177,23 +1175,38 @@
         }
         batch = [];
       };
-      for (let i = 0; i < queue.length; i++) {
-        if (o.shouldYield && o.shouldYield()) { await check(); return { uploaded: sent, yielded: true }; }
-        const info = queue[i];
-        if (o.onFileStart) o.onFileStart({ name: info.name, kind: 'video', size: info.size, index: Math.min(started++, total - 1), count: total });
-        const blob = await cacheGetBlob(noteId, info.name);
-        if (!blob) throw uploadError('A video part waiting to upload is missing from this device.');
-        const bytes = new Uint8Array(await blobBytes(blob));
-        if (bytes.length !== info.size) throw uploadError('A video part waiting to upload is damaged on this device (wrong size).');
-        const sha = await sha256Hex(bytes);
-        if (info.sha && info.sha !== sha) throw uploadError('A video part waiting to upload is damaged on this device.');
-        await uploadBytes(noteId, info.name, bytes, sha, (loaded, tot) => {
-          if (o.onFileProgress) o.onFileProgress({ name: info.name, kind: 'video', loaded, total: tot || bytes.length });
-        });
-        batch.push(info);
-        if (batch.length >= VERIFY_EVERY) await check();
-        if (o.shouldYield && o.shouldYield()) { await check(); return { uploaded: sent, yielded: true }; }
-      }
+      const VIDEO_PART_CONCURRENCY = 6;
+      let nextIdx = 0;
+      let yielded = false;
+      let firstErr = null;
+      const workers = Math.min(VIDEO_PART_CONCURRENCY, queue.length);
+      await Promise.all(Array.from({ length: workers }, async () => {
+        while (!firstErr && !yielded) {
+          if (o.shouldYield && o.shouldYield()) { yielded = true; return; }
+          const i = nextIdx++;
+          if (i >= queue.length) return;
+          const info = queue[i];
+          if (o.onFileStart) o.onFileStart({ name: info.name, kind: 'video', size: info.size, index: Math.min(started++, total - 1), count: total });
+          try {
+            const blob = await cacheGetBlob(noteId, info.name);
+            if (!blob) throw uploadError('A video part waiting to upload is missing from this device.');
+            const bytes = new Uint8Array(await blobBytes(blob));
+            if (bytes.length !== info.size) throw uploadError('A video part waiting to upload is damaged on this device (wrong size).');
+            const sha = await sha256Hex(bytes);
+            if (info.sha && info.sha !== sha) throw uploadError('A video part waiting to upload is damaged on this device.');
+            await uploadBytes(noteId, info.name, bytes, sha, (loaded, tot) => {
+              if (o.onFileProgress) o.onFileProgress({ name: info.name, kind: 'video', loaded, total: tot || bytes.length });
+            });
+            batch.push(info);
+          } catch (e) {
+            if (!firstErr) firstErr = e;
+            return;
+          }
+          if (o.shouldYield && o.shouldYield()) { yielded = true; return; }
+        }
+      }));
+      if (firstErr) throw firstErr;
+      if (yielded) { await check(); return { uploaded: sent, yielded: true }; }
       await check();
       queue = failed;
     }

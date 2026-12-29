@@ -122,26 +122,77 @@ const Config = {
 // its parts). A phone that falls asleep in the middle is what makes big uploads fragile. Best effort: browsers
 // without the Wake Lock API simply carry on, and the upload still resumes from the next part if it is cut.
 const KeepAwake = {
-  lock: null, count: 0, pending: false,
+  lock: null, count: 0, uploadHold: false, pending: false, timer: 0,
+  wanted() { return this.count > 0 || this.uploadHold; },
+  isActive() { return !!this.lock; },
+  startHeartbeat() {
+    if (this.timer) return;
+    this.timer = setInterval(() => {
+      if (!this.wanted()) { this.stopHeartbeat(); return; }
+      if (!this.lock && document.visibilityState === 'visible') this.request();
+    }, 15000);
+  },
+  stopHeartbeat() {
+    if (!this.timer) return;
+    clearInterval(this.timer);
+    this.timer = 0;
+  },
+  releaseIfIdle() {
+    if (this.wanted()) return;
+    this.stopHeartbeat();
+    if (this.lock) {
+      const l = this.lock;
+      this.lock = null;
+      l.release().catch(() => {});
+    }
+  },
   async request() {
-    if (this.lock || this.pending || this.count <= 0 || !navigator.wakeLock || document.visibilityState !== 'visible') return;
+    if (this.lock || this.pending || !this.wanted() || !navigator.wakeLock || document.visibilityState !== 'visible') return;
     this.pending = true;
     try {
       const sentinel = await navigator.wakeLock.request('screen');
-      if (this.count <= 0) { sentinel.release().catch(() => {}); return; }
+      if (!this.wanted()) { sentinel.release().catch(() => {}); return; }
       this.lock = sentinel;
-      sentinel.addEventListener('release', () => { if (this.lock === sentinel) this.lock = null; });
-    } catch (e) { /* refused (low battery, say): not essential */ }
+      this.startHeartbeat();
+      sentinel.addEventListener('release', () => {
+        if (this.lock === sentinel) this.lock = null;
+        if (this.wanted() && document.visibilityState === 'visible') {
+          setTimeout(() => { this.request(); }, 250);
+        }
+      });
+      if (typeof scheduleSyncRender === 'function' && typeof SyncJobs !== 'undefined' && SyncJobs.size) {
+        scheduleSyncRender();
+      }
+    } catch (e) { /* refused (low battery, say): will retry on next visibility/focus/heartbeat */ }
     finally { this.pending = false; }
   },
-  acquire() { this.count++; return this.request(); },
+  acquire() {
+    this.count++;
+    this.startHeartbeat();
+    return this.request();
+  },
   release() {
     this.count = Math.max(0, this.count - 1);
-    if (!this.count && this.lock) { const l = this.lock; this.lock = null; l.release().catch(() => {}); }
+    this.releaseIfIdle();
+  },
+  syncUploadHold() {
+    const busy =
+      (typeof SyncJobs !== 'undefined' && SyncJobs.size > 0) ||
+      (typeof ksHasAnyActiveUploads === 'function' && ksHasAnyActiveUploads()) ||
+      (window.KSFiles && typeof window.KSFiles.isUploading === 'function' && window.KSFiles.isUploading());
+    this.uploadHold = !!busy;
+    if (this.uploadHold) {
+      this.startHeartbeat();
+      this.request();
+    } else {
+      this.releaseIfIdle();
+    }
   },
 };
 window.KeepAwake = KeepAwake;
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') KeepAwake.request(); });
+window.addEventListener('focus', () => { if (KeepAwake.wanted()) KeepAwake.request(); });
+window.addEventListener('pageshow', () => { if (KeepAwake.wanted()) KeepAwake.request(); });
 
 // The app's whole view of storage. Everything lives in your Backblaze B2 bucket (see b2.js);
 // photos and audio are separate files there (see media.js).
@@ -159,23 +210,24 @@ const API = {
   // onFileDone, onText.
   async saveNote(id, payload, report) {
     const r = report || {};
-    if (payload && payload.mediaKeep && payload.mediaKeep.length && window.KSMedia) {
-      const hasVideo = !!(payload.mediaKinds && Object.values(payload.mediaKinds).includes('video'));
-      if (hasVideo) KeepAwake.acquire();
-      try {
+    KeepAwake.acquire();
+    try {
+      if (payload && payload.mediaKeep && payload.mediaKeep.length && window.KSMedia) {
         const up = await KSMedia.uploadPending(id, payload.mediaKeep, {
           sizes: payload.mediaSizes,
           onPlan: r.onPlan, onFileStart: r.onFileStart, onFileProgress: r.onFileProgress, onFileDone: r.onFileDone,
           shouldYield: r.shouldYield,
         });
         if (up && up.yielded) return { yielded: true };
-      } finally { if (hasVideo) KeepAwake.release(); }
+      }
+      if (r.shouldYield && r.shouldYield()) return { yielded: true };
+      if (r.onText) r.onText('active', 0);
+      const out = await KSB2.saveNote(id, payload, r.onText ? (f) => r.onText('active', f) : null);
+      if (r.onText) r.onText('done', 1);
+      return out;
+    } finally {
+      KeepAwake.release();
     }
-    if (r.shouldYield && r.shouldYield()) return { yielded: true };
-    if (r.onText) r.onText('active', 0);
-    const out = await KSB2.saveNote(id, payload, r.onText ? (f) => r.onText('active', f) : null);
-    if (r.onText) r.onText('done', 1);
-    return out;
   },
   deleteNote(id) { return KSB2.deleteNote(id); },
   getVault(id) { return KSB2.getVault(id); },
@@ -1419,40 +1471,52 @@ let syncSummaryShown = false; // the bar is showing the reopen summary, not a li
 
 // Throughput & ETA estimator across the active upload session (tracks ONLY bytes sent in this
 // session so resuming mid-batch or appending new photos never skews speed or ETA).
-const SyncRate = { startedAt: 0, sentBytes: 0, lastSampleAt: 0, lastSampleBytes: 0, ewmaBps: 0 };
+const SyncRate = { startedAt: 0, sentBytes: 0, lastSampleAt: 0, lastSampleBytes: 0, lastByteAt: 0, ewmaBps: 0 };
 
 function resetSyncRate() {
   SyncRate.startedAt = 0;
   SyncRate.sentBytes = 0;
   SyncRate.lastSampleAt = 0;
   SyncRate.lastSampleBytes = 0;
+  SyncRate.lastByteAt = 0;
   SyncRate.ewmaBps = 0;
 }
 
 function recordSyncBytes(deltaBytes) {
   if (!(deltaBytes > 0)) return;
   const now = Date.now();
+  if (SyncRate.lastByteAt && (now - SyncRate.lastByteAt) > 4000) {
+    resetSyncRate();
+  }
   if (!SyncRate.startedAt) {
     SyncRate.startedAt = now;
     SyncRate.lastSampleAt = now;
     SyncRate.lastSampleBytes = 0;
   }
   SyncRate.sentBytes += deltaBytes;
+  SyncRate.lastByteAt = now;
   const dt = (now - SyncRate.lastSampleAt) / 1000;
-  if (dt >= 0.4) {
+  if (dt >= 0.15) {
     const inst = (SyncRate.sentBytes - SyncRate.lastSampleBytes) / dt;
-    SyncRate.ewmaBps = SyncRate.ewmaBps > 0 ? (SyncRate.ewmaBps * 0.65 + inst * 0.35) : inst;
+    SyncRate.ewmaBps = SyncRate.ewmaBps > 0 ? (SyncRate.ewmaBps * 0.6 + inst * 0.4) : inst;
     SyncRate.lastSampleAt = now;
     SyncRate.lastSampleBytes = SyncRate.sentBytes;
   }
+  if (SyncJobs.size) scheduleSyncRender();
 }
 
 function currentUploadBps() {
-  if (SyncRate.ewmaBps > 0) return SyncRate.ewmaBps;
   if (!SyncRate.startedAt || SyncRate.sentBytes <= 0) return 0;
-  const elapsed = (Date.now() - SyncRate.startedAt) / 1000;
-  return elapsed >= 0.35 ? SyncRate.sentBytes / elapsed : 0;
+  if (SyncRate.lastByteAt && (Date.now() - SyncRate.lastByteAt) > 5000) return 0;
+  if (SyncRate.ewmaBps > 0) return SyncRate.ewmaBps;
+  const elapsed = Math.max(0.15, (Date.now() - SyncRate.startedAt) / 1000);
+  return SyncRate.sentBytes / elapsed;
 }
+
+window.KSUploadTelemetry = {
+  onBytes(delta) { recordSyncBytes(delta); },
+  currentBps: currentUploadBps,
+};
 
 function fmtEta(seconds) {
   if (!isFinite(seconds) || seconds < 0) return '';
@@ -1473,7 +1537,7 @@ function fmtRate(bps) {
 }
 
 function newSyncJob(noteId, title) {
-  return { noteId, title: title || '', files: {}, current: null, text: 'wait', textFraction: 0, prep: null };
+  return { noteId, title: title || '', files: {}, inFlight: {}, current: null, text: 'wait', textFraction: 0, prep: null };
 }
 
 // Fills a job's file list from what this device knows about them (merging without losing done files).
@@ -1495,10 +1559,12 @@ async function fillJobFiles(job, batch) {
 async function syncJobBegin(noteId, title, batch, owner, existingJob) {
   if (!SyncJobs.size) resetSyncRate();
   const job = existingJob || SyncJobs.get(noteId) || newSyncJob(noteId, title);
+  if (!job.inFlight) job.inFlight = {};
   if (title) job.title = title;
   job.owner = owner || job.owner || 'editor';
   SyncJobs.set(noteId, job);
   syncSummaryShown = false;
+  KeepAwake.syncUploadHold();
   await fillJobFiles(job, batch);
   refreshBootSyncBanner();
   scheduleSyncRender();
@@ -1528,28 +1594,31 @@ function jobReporter(noteId, state) {
     },
     onFileStart(f) {
       const j = job(); if (!j) return;
-      j.current = { name: f.name, kind: f.kind, size: f.size, loaded: 0, fraction: 0, index: f.index, count: f.count };
+      if (!j.inFlight) j.inFlight = {};
+      const rec = { name: f.name, kind: f.kind, size: f.size, loaded: 0, fraction: 0, index: f.index, count: f.count };
+      j.inFlight[f.name] = rec;
+      j.current = rec;
       j.prep = null;
       scheduleSyncRender();
     },
     onFileProgress(p) {
-      const j = job(); if (!j || !j.current) return;
-      const loaded = Math.max(0, Math.min(p.total || j.current.size || p.loaded || 0, p.loaded || 0));
-      const delta = loaded - (j.current.loaded || 0);
-      if (delta > 0) recordSyncBytes(delta);
-      j.current.loaded = loaded;
-      j.current.fraction = p.total ? Math.min(1, loaded / p.total) : 0;
+      const j = job(); if (!j) return;
+      const rec = (p.name && j.inFlight && j.inFlight[p.name]) || j.current;
+      if (!rec) return;
+      const total = p.total || rec.size || p.loaded || 0;
+      const loaded = Math.max(0, Math.min(total, p.loaded || 0));
+      rec.loaded = loaded;
+      rec.fraction = total ? Math.min(1, loaded / total) : 0;
+      j.current = rec;
       scheduleSyncRender();
     },
     onFileDone(f) {
       const j = job(); if (!j) return;
-      if (j.current && j.current.name === f.name) {
-        const rem = (f.size || 0) - (j.current.loaded || 0);
-        if (rem > 0) recordSyncBytes(rem);
-      }
+      if (j.inFlight) delete j.inFlight[f.name];
       const e = j.files[f.name];
       if (e) e.done = true; else j.files[f.name] = { kind: f.kind, size: f.size, done: true };
-      j.current = null;
+      const remaining = j.inFlight ? Object.values(j.inFlight) : [];
+      j.current = remaining.length ? remaining[remaining.length - 1] : null;
       scheduleSyncRender();
     },
     onText(st, frac) {
@@ -1579,10 +1648,14 @@ function summarizeJobs(jobs) {
       k.total++; k.bytes += f.size || 0;
       if (f.done) { k.done++; k.bytesDone += f.size || 0; }
     }
-    if (j.current) {
-      const k = kindBucket(sum, j.current.kind);
-      k.bytesDone += (j.current.size || 0) * j.current.fraction;
-      sum.current = j.current;
+    const inFlightList = j.inFlight ? Object.values(j.inFlight) : (j.current ? [j.current] : []);
+    for (const cur of inFlightList) {
+      if (j.files[cur.name] && j.files[cur.name].done) continue;
+      const k = kindBucket(sum, cur.kind);
+      k.bytesDone += (cur.size || 0) * (cur.fraction || 0);
+    }
+    if (inFlightList.length) {
+      sum.current = j.current || inFlightList[inFlightList.length - 1];
       sum.currentJob = j;
     }
     if (j.prep) { sum.preparing = j.prep; sum.preparingJob = j; }
@@ -1660,21 +1733,29 @@ function jobHeadline(sum) {
 
 function jobMetaText(sum) {
   const totalFiles = sum.photo.total + sum.audio.total + sum.video.total;
-  if (!totalFiles) return '';
+  const bps = currentUploadBps();
+  if (!totalFiles) {
+    const parts = [];
+    if (bps > 0) parts.push(fmtRate(bps));
+    if (KeepAwake.isActive()) parts.push('Screen kept on');
+    return parts.join(' \u00b7 ');
+  }
   const totalBytes = sum.photo.bytes + sum.audio.bytes + sum.video.bytes;
   const doneBytes = Math.min(totalBytes, Math.round(sum.photo.bytesDone + sum.audio.bytesDone + sum.video.bytesDone));
   const remBytes = Math.max(0, totalBytes - doneBytes);
   const pct = Math.round((overallFraction(sum) || 0) * 100);
   const parts = [`${pct}%`];
   if (totalBytes > 0) parts.push(`${formatBytes(doneBytes)} / ${formatBytes(totalBytes)}`);
-  const bps = currentUploadBps();
-  if (bps > 0 && remBytes > 0) {
+  if (bps > 0) {
     parts.push(fmtRate(bps));
-    const eta = fmtEta(remBytes / bps);
-    if (eta) parts.push(eta);
+    if (remBytes > 0) {
+      const eta = fmtEta(remBytes / bps);
+      if (eta) parts.push(eta);
+    }
   } else if (sum.current && remBytes > 0) {
-    parts.push('Estimating time\u2026');
+    parts.push('Estimating speed\u2026');
   }
+  if (KeepAwake.isActive()) parts.push('Screen kept on');
   return parts.join(' \u00b7 ');
 }
 
@@ -1712,6 +1793,7 @@ let pendingSyncBatchError = null;
 function syncJobDrop(noteId) {
   SyncJobs.delete(noteId);
   clearTimeout(syncRenderTimer); syncRenderTimer = 0;
+  KeepAwake.syncUploadHold();
   if (SyncJobs.size) {
     renderSyncJobs();
   } else {
@@ -1736,6 +1818,7 @@ function syncJobEnd(noteId, outcome /* 'ok' | 'offline' | 'error' */, message, r
   if (outcome === 'error') {
     pendingSyncBatchError = { message: message || 'Couldn\u2019t save \u2014 tap to retry', retry: retry || (() => flushOutbox({ manual: true })) };
   }
+  KeepAwake.syncUploadHold();
   if (SyncJobs.size) { renderSyncJobs(); return; }
   resetSyncRate();
   refreshBootSyncBanner();
@@ -2783,6 +2866,23 @@ function wantThumb(img) {
   if (tile && isLazyPhotoRef(src)) tile.classList.add('is-loading');
   thumbQueue.push({ img, src, noteId: editingNoteId });
   pumpThumbs();
+}
+
+function prioritizePhotoThumb(photoId) {
+  const src = editorPhotos[photoId];
+  if (!src || !isLazyPhotoRef(src)) return;
+  const idx = thumbQueue.findIndex((item) => item.src === src);
+  if (idx > 0) {
+    const [item] = thumbQueue.splice(idx, 1);
+    thumbQueue.unshift(item);
+    pumpThumbs();
+  } else if (idx < 0 && !thumbUrls.has(mediaSig(src))) {
+    const img = document.querySelector(`#editor-body .photo-tile[data-id="${photoId}"] img`);
+    if (img) {
+      thumbQueue.unshift({ img, src, noteId: editingNoteId });
+      pumpThumbs();
+    }
+  }
 }
 
 function observeThumb(img) {
@@ -3943,19 +4043,25 @@ function ksUpdateMainUploadStatusBar() {
   for (const u of ksActiveUploads.values()) {
     if (!u.done && !u.error) active.push(u);
   }
+  KeepAwake.syncUploadHold();
   if (active.length > 0) {
     ksHadActiveUploads = true;
     const avgPct = active.reduce((s, u) => s + (typeof u.pct === 'number' ? Math.max(0, Math.min(1, u.pct)) : 0), 0) / active.length;
     const pctInt = Math.round(avgPct * 100);
+    const liveSpd = fmtRate(currentUploadBps());
     let label = '';
     let meta = '';
     if (active.length === 1) {
       const u = active[0];
       label = `${u.kind === 'folder' ? 'Uploading folder' : 'Uploading'} ${u.name}`;
       meta = u.status || `${pctInt}%`;
+      if (liveSpd && !meta.includes('/s')) meta += ` · ${liveSpd}`;
     } else {
       label = `Uploading ${active.length} items…`;
-      meta = `${pctInt}%`;
+      meta = `${pctInt}%` + (liveSpd ? ` · ${liveSpd}` : '');
+    }
+    if (KeepAwake.isActive() && !meta.includes('Screen')) {
+      meta += ' · Screen kept on';
     }
     if (!SyncJobs.size) {
       syncBarSet(label, avgPct, null, meta, null);
@@ -4002,11 +4108,26 @@ function ksBuildUploadPlaceholderEl(entry) {
     btn.className = 'ks-up-dismiss';
     btn.textContent = '×';
     btn.title = 'Dismiss';
+    btn.setAttribute('aria-label', 'Dismiss failed upload');
     btn.onclick = (e) => {
       e.preventDefault();
       e.stopPropagation();
       ksActiveUploads.delete(entry.id);
       el.remove();
+    };
+    el.appendChild(btn);
+  } else if (typeof entry.onCancel === 'function') {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ks-up-cancel';
+    btn.textContent = '×';
+    btn.title = 'Cancel upload';
+    btn.setAttribute('aria-label', 'Cancel upload');
+    btn.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      btn.disabled = true;
+      entry.onCancel();
     };
     el.appendChild(btn);
   }
@@ -4053,6 +4174,7 @@ function ksCreateUploadPlaceholder(opts) {
     pct: typeof o.pct === 'number' ? o.pct : 0,
     error: null,
     done: false,
+    onCancel: typeof o.onCancel === 'function' ? o.onCancel : null,
     el: null,
   };
   ksActiveUploads.set(entry.id, entry);
@@ -4125,6 +4247,13 @@ async function ksAppendFileCardToClosedNote(targetNoteId, rec, stats) {
       '" data-mime="' + escapeHTML(rec.mime || '') + '"></ks-file><div><br></div>';
     const rawHtml = cached.content.html || textToHTML(cached.content.body || '');
     const doc = new DOMParser().parseFromString('<!doctype html><body>' + String(rawHtml || ''), 'text/html');
+    const existingCard = doc.body.querySelector(`ks-file[data-id="${CSS.escape(rec.id)}"]`);
+    if (existingCard) {
+      existingCard.setAttribute('data-name', rec.name || '');
+      existingCard.setAttribute('data-size', String(rec.size || (stats && stats.bytes) || 0));
+      existingCard.setAttribute('data-count', String((stats && stats.totalItems) || 0));
+      existingCard.setAttribute('data-mime', rec.mime || '');
+    } else {
     const todayKey = ksLocalDateKey(Date.now());
     let todayHeader = doc.body.querySelector(`ks-date[data-date="${todayKey}"]`);
     if (!todayHeader) {
@@ -4138,6 +4267,7 @@ async function ksAppendFileCardToClosedNote(targetNoteId, rec, stats) {
     while (frag.firstChild) {
       if (nextSec) doc.body.insertBefore(frag.firstChild, nextSec);
       else doc.body.appendChild(frag.firstChild);
+    }
     }
     const newHtml = sanitizeHTML(doc.body.innerHTML);
     const snapshot = {
@@ -4193,6 +4323,8 @@ function ksStripEmptyTopDateSection(html) {
 
 function setEditorContent(content) {
   document.getElementById('editor-title').value = content.title || '';
+  editorMediaManifest = (content._lazyManifest && typeof content._lazyManifest === 'object') ? { ...content._lazyManifest } : {};
+  editorMediaKey = content._lazyMediaKey || null;
   clearAudioUrls();
   editorAudio = sanitizeAudioMap(content.audio);
   const bodyEl = document.getElementById('editor-body');
@@ -4210,8 +4342,6 @@ function setEditorContent(content) {
     const el = document.createElement('ks-video'); el.setAttribute('data-id', id); videoWrap.appendChild(el);
   }
   hydrateVideos(bodyEl);
-  editorMediaManifest = (content._lazyManifest && typeof content._lazyManifest === 'object') ? { ...content._lazyManifest } : {};
-  editorMediaKey = content._lazyMediaKey || null;
   clearThumbUrls();
   // Accept both data:image/... URLs and lazy ks-media:<name> references (loaded on scroll).
   editorPhotos = {};
@@ -6249,6 +6379,10 @@ function mmss(sec) {
 function fmtDur(sec) { return Number(sec) > 0 ? mmss(sec) : '\u2013:\u2013\u2013'; }
 
 function audioMime(dataUrl) {
+  if (isLazyPhotoRef(dataUrl)) {
+    const em = editorMediaManifest[lazyRefName(dataUrl)];
+    return (em && typeof em.t === 'string') ? em.t.toLowerCase() : '';
+  }
   const m = /^data:([^;,]+)/.exec(dataUrl || '');
   return m ? m[1].toLowerCase() : '';
 }
@@ -6260,13 +6394,14 @@ function audioExtFor(clip) {
   return m ? m[1].toLowerCase() : 'audio';
 }
 
-// Only well-formed clips with audio data: URLs are ever loaded.
+// Accepts both inline data:audio/... URLs and lazy ks-media:<name> references.
 function sanitizeAudioMap(map) {
   const out = {};
   if (!map || typeof map !== 'object') return out;
   for (const id of Object.keys(map)) {
     const a = map[id];
-    if (!AUDIO_ID_RE.test(id) || !a || typeof a.data !== 'string' || !/^data:audio\//.test(a.data)) continue;
+    if (!AUDIO_ID_RE.test(id) || !a || typeof a.data !== 'string') continue;
+    if (!/^data:audio\//.test(a.data) && !isLazyPhotoRef(a.data)) continue;
     out[id] = {
       data: a.data,
       dur: Math.min(Math.max(Number(a.dur) || 0, 0), 86400),
@@ -6284,14 +6419,37 @@ function clipIndex(id) {
 
 // ---- the chip in the text ----
 
+function isLazyClipPending(id) {
+  const clip = editorAudio[id];
+  return !!(clip && isLazyPhotoRef(clip.data) && !audioUrls.has(id));
+}
+
 function audioChipHTML(id) {
   const clip = editorAudio[id];
   if (!clip) return '<span class="audio-chip is-missing" role="img" aria-label="Audio clip missing">Clip missing</span>';
+  const loading = isLazyClipPending(id);
+  const failed = loading && audioLoadFailed.has(id);
+  const prio = loading && audioPrioritizedId === id;
   const t = fmtDur(clip.dur);
-  const label = clip.dur > 0 ? `Play audio clip, ${t}` : 'Play audio clip';
-  return `<span class="audio-chip" data-id="${id}">` +
+  const cls = ['audio-chip'];
+  if (failed) cls.push('is-error');
+  else if (loading) cls.push('is-loading');
+  if (prio) cls.push('is-prioritized');
+  const timeText = failed
+    ? 'Tap to retry'
+    : prio
+      ? (clip.dur > 0 ? `${t} · Loading…` : 'Loading…')
+      : loading
+        ? (clip.dur > 0 ? `${t} · Loading…` : 'Loading…')
+        : t;
+  const label = failed
+    ? 'Retry loading audio clip'
+    : loading
+      ? 'Prioritize loading audio clip'
+      : (clip.dur > 0 ? `Play audio clip, ${t}` : 'Play audio clip');
+  return `<span class="${cls.join(' ')}" data-id="${id}">` +
     `<button type="button" class="audio-play" aria-label="${label}" aria-pressed="false"></button>` +
-    `<span class="audio-time" aria-hidden="true">${t}</span>` +
+    `<span class="audio-time" aria-hidden="true">${timeText}</span>` +
     `<button type="button" class="audio-more" aria-label="Clip options" aria-haspopup="dialog"></button></span>`;
 }
 
@@ -6427,21 +6585,170 @@ function renderClipConvUI(id) {
 }
 
 let autoConvertToken = 0;
+let audioLoadToken = 0;
+const lazyAudioBlobs = new Map();     // clip id -> Blob (loaded from KSMedia.loadOne)
+const audioLoadPending = new Map();   // clip id -> Promise<Blob>
+const audioLoadFailed = new Set();    // clip ids that failed to load (tap to retry)
+let audioLoadQueue = [];              // [{ id, noteId, token }]
+let audioLoadActive = 0;
+const AUDIO_LOAD_CONCURRENCY = 2;
+let audioPrioritizedId = null;        // clip id user explicitly tapped while loading
+let pendingAutoplayClipId = null;     // clip id to auto-play the moment it finishes loading
+
+function refreshAudioChip(id) {
+  document.querySelectorAll(`#editor-body ks-audio[data-id="${id}"]`).forEach((el) => {
+    el.innerHTML = audioChipHTML(id);
+  });
+  renderVoiceViews();
+}
+
+function isAmrClipOrRef(clip) {
+  if (!clip || !window.KSAmr) return false;
+  if (isLazyPhotoRef(clip.data)) {
+    const mime = audioMime(clip.data);
+    return KSAmr.isAmrClip({ data: mime ? `data:${mime};base64,` : '', name: clip.name || '' });
+  }
+  return KSAmr.isAmrClip(clip);
+}
+
+function ensureAudioClipLoaded(id, opts) {
+  const o = opts || {};
+  const clip = editorAudio[id];
+  if (!clip) return Promise.reject(new Error('missing'));
+  if (!isLazyPhotoRef(clip.data)) return Promise.resolve(null);
+  if (lazyAudioBlobs.has(id) && audioUrls.has(id)) return Promise.resolve(lazyAudioBlobs.get(id));
+  if (audioLoadPending.has(id)) {
+    if (o.priority) {
+      audioPrioritizedId = id;
+      refreshAudioChip(id);
+    }
+    return audioLoadPending.get(id);
+  }
+
+  const targetNoteId = editingNoteId;
+  const myToken = audioLoadToken;
+  const name = lazyRefName(clip.data);
+  const entryMeta = editorMediaManifest[name];
+  if (!entryMeta || !window.KSMedia || !KSMedia.loadOne) {
+    audioLoadFailed.add(id);
+    refreshAudioChip(id);
+    return Promise.reject(new Error('Audio record missing'));
+  }
+
+  audioLoadFailed.delete(id);
+  if (o.priority) audioPrioritizedId = id;
+  refreshAudioChip(id);
+
+  const p = (async () => {
+    try {
+      const loaded = await KSMedia.loadOne(targetNoteId, name, entryMeta, editorMediaKey);
+      if (!editorShowing(targetNoteId) || audioLoadToken !== myToken || !editorAudio[id]) return null;
+      const oldUrl = audioUrls.get(id);
+      if (oldUrl) URL.revokeObjectURL(oldUrl);
+      const url = URL.createObjectURL(loaded.blob);
+      lazyAudioBlobs.set(id, loaded.blob);
+      audioUrls.set(id, url);
+      audioLoadFailed.delete(id);
+      if (audioPrioritizedId === id) audioPrioritizedId = null;
+      refreshAudioChip(id);
+
+      // Update open Clip Options dialog if it's currently showing this clip
+      if (clipDialogId === id) {
+        const metaEl = document.getElementById('clip-meta');
+        if (metaEl) {
+          metaEl.textContent = [
+            fmtDur(editorAudio[id].dur), formatBytes(loaded.size || estimateImageBytes(editorAudio[id].data)),
+            audioExtFor(editorAudio[id]).toUpperCase(), editorAudio[id].name,
+          ].filter(Boolean).join(' \u00b7 ');
+        }
+        const problem = document.getElementById('clip-error');
+        if (problem) problem.hidden = true;
+        renderClipConvUI(id);
+        renderVoiceViews();
+      }
+
+      if (!(editorAudio[id].dur > 0)) {
+        ensureClipDuration(id).then(() => { if (clipDialogId === id) renderVoiceViews(); });
+      }
+
+      // If user tapped Play on this clip while it was loading, start playing immediately!
+      if (pendingAutoplayClipId === id) {
+        pendingAutoplayClipId = null;
+        toggleClipPlayback(id);
+      }
+
+      return loaded.blob;
+    } catch (e) {
+      if (editorShowing(targetNoteId) && audioLoadToken === myToken) {
+        audioLoadFailed.add(id);
+        if (audioPrioritizedId === id) audioPrioritizedId = null;
+        if (pendingAutoplayClipId === id) {
+          pendingAutoplayClipId = null;
+          toast(e && e.notCached ? e.message : 'Couldn’t load audio clip — tap to retry');
+        }
+        refreshAudioChip(id);
+      }
+      throw e;
+    } finally {
+      audioLoadPending.delete(id);
+    }
+  })();
+
+  audioLoadPending.set(id, p);
+  return p;
+}
+
+function pumpAudioQueue() {
+  while (audioLoadActive < AUDIO_LOAD_CONCURRENCY && audioLoadQueue.length) {
+    const job = audioLoadQueue.shift();
+    if (!job || job.token !== audioLoadToken || !editorShowing(job.noteId)) continue;
+    if (!isLazyClipPending(job.id) || audioLoadPending.has(job.id)) continue;
+    audioLoadActive++;
+    ensureAudioClipLoaded(job.id).catch(() => {}).finally(() => {
+      audioLoadActive = Math.max(0, audioLoadActive - 1);
+      pumpAudioQueue();
+    });
+  }
+}
+
+function prioritizeAudioClip(id, opts) {
+  const o = opts || {};
+  if (!editorAudio[id]) return Promise.resolve(null);
+  if (o.autoplay) pendingAutoplayClipId = id;
+  // Remove from background queue so we launch it IMMEDIATELY in a priority lane
+  audioLoadQueue = audioLoadQueue.filter((j) => j.id !== id);
+  return ensureAudioClipLoaded(id, { priority: true });
+}
 
 function hydrateAudioChips(root) {
   clipConvState.clear();
   clipBatchState = null;
+  audioLoadQueue = [];
+  audioLoadFailed.clear();
+  audioPrioritizedId = null;
+  pendingAutoplayClipId = null;
+  const myLoadToken = ++audioLoadToken;
   editorActivityHide(0);
   const amrIds = [];
+  const lazyIds = [];
   root.querySelectorAll('ks-audio').forEach((el) => {
     const id = el.getAttribute('data-id');
     const clip = editorAudio[id];
-    if (clip && window.KSAmr && KSAmr.isAmrClip(clip)) {
+    if (clip && isLazyPhotoRef(clip.data)) {
+      lazyIds.push(id);
+    } else if (clip && window.KSAmr && KSAmr.isAmrClip(clip)) {
       amrIds.push(id);
     }
     el.setAttribute('contenteditable', 'false');
     el.innerHTML = audioChipHTML(id);
   });
+  if (lazyIds.length) {
+    const targetNoteId = editingNoteId;
+    for (const id of lazyIds) {
+      audioLoadQueue.push({ id, noteId: targetNoteId, token: myLoadToken });
+    }
+    pumpAudioQueue();
+  }
   if (amrIds.length && window.KSAmr) {
     const targetNoteId = editingNoteId;
     const myToken = ++autoConvertToken;
@@ -6651,7 +6958,7 @@ async function convertClipInPlaceToMp3(id, onProgress) {
   if (decodedAmrPending.has(id)) return decodedAmrPending.get(id);
   const clip = editorAudio[id];
   if (!clip) throw new Error('missing');
-  if (!window.KSAmr || !KSAmr.isAmrClip(clip)) {
+  if (!window.KSAmr || !isAmrClipOrRef(clip)) {
     return { url: audioUrlSync(id), duration: clip.dur || 0 };
   }
   const targetNoteId = editingNoteId;
@@ -6659,8 +6966,15 @@ async function convertClipInPlaceToMp3(id, onProgress) {
   const p = (async () => {
     const cur = editorAudio[id];
     if (!cur) throw new Error('missing');
-    const comma = cur.data.indexOf(',');
-    const bytes = b64ToBytes(cur.data.slice(comma + 1));
+    let bytes;
+    if (isLazyPhotoRef(cur.data)) {
+      const blobLoaded = lazyAudioBlobs.get(id) || await ensureAudioClipLoaded(id, { priority: true });
+      if (!blobLoaded) throw new Error('missing');
+      bytes = new Uint8Array(await blobLoaded.arrayBuffer());
+    } else {
+      const comma = cur.data.indexOf(',');
+      bytes = b64ToBytes(cur.data.slice(comma + 1));
+    }
     let blob, duration;
     try {
       ({ blob, duration } = await KSAmr.convertAmrToMp3(bytes, {
@@ -6718,13 +7032,20 @@ async function decodeAmrClipToUrl(id) {
 function voiceSourceForClip(id) {
   const clip = editorAudio[id];
   if (!clip) return null;
-  const isAmr = !!(window.KSAmr && KSAmr.isAmrClip(clip));
+  const isAmr = isAmrClipOrRef(clip);
   return {
     clipId: id,
     url: isAmr ? (decodedAmrUrls.get(id) || null) : audioUrlSync(id),
     dur: clip.dur || 0,
     isAmr,
-    bytes: async () => b64ToBytes(clip.data.slice(clip.data.indexOf(',') + 1)).buffer,
+    bytes: async () => {
+      if (isLazyPhotoRef(clip.data)) {
+        const b = lazyAudioBlobs.get(id) || await ensureAudioClipLoaded(id, { priority: true });
+        if (!b) throw new Error('Audio clip unavailable');
+        return b.arrayBuffer();
+      }
+      return b64ToBytes(clip.data.slice(clip.data.indexOf(',') + 1)).buffer;
+    },
   };
 }
 
@@ -6972,11 +7293,16 @@ async function ensureClipDuration(id) {
   if (!clip || clip.dur > 0) return;
   try {
     let d = 0;
-    if (window.KSAmr && KSAmr.isAmrClip(clip)) {
-      const comma = clip.data.indexOf(',');
-      if (comma > 0) d = KSAmr.probeDuration(b64ToBytes(clip.data.slice(comma + 1)));
+    if (isAmrClipOrRef(clip)) {
+      if (isLazyPhotoRef(clip.data)) {
+        const b = lazyAudioBlobs.get(id);
+        if (b) d = KSAmr.probeDuration(new Uint8Array(await b.arrayBuffer()));
+      } else {
+        const comma = clip.data.indexOf(',');
+        if (comma > 0) d = KSAmr.probeDuration(b64ToBytes(clip.data.slice(comma + 1)));
+      }
     }
-    if (!(d > 0)) d = await probeAudioDuration(audioUrlSync(id));
+    if (!(d > 0) && audioUrlSync(id)) d = await probeAudioDuration(audioUrlSync(id));
     if (d > 0) voiceLearnDuration('clip:' + id, d);
   } catch (e) { /* the length just stays unknown */ }
 }
@@ -7049,6 +7375,13 @@ function registerMiniPlayer(el, key, known, getSource) {
 }
 
 function clearAudioUrls() {
+  audioLoadToken++;
+  audioLoadQueue = [];
+  audioLoadPending.clear();
+  audioLoadFailed.clear();
+  audioPrioritizedId = null;
+  pendingAutoplayClipId = null;
+  lazyAudioBlobs.clear();
   voiceStop();
   for (const url of audioUrls.values()) URL.revokeObjectURL(url);
   audioUrls.clear();
@@ -7058,6 +7391,12 @@ function clearAudioUrls() {
 }
 
 function toggleClipPlayback(id) {
+  if (!editorAudio[id]) return;
+  if (isLazyClipPending(id)) {
+    prioritizeAudioClip(id, { autoplay: true }).catch(() => {});
+    return;
+  }
+  pendingAutoplayClipId = null;
   voiceToggle('clip:' + id, () => voiceSourceForClip(id));
   if (editorAudio[id] && !(editorAudio[id].dur > 0)) ensureClipDuration(id);
 }
@@ -7072,18 +7411,24 @@ function openClipDialog(id) {
   voicePause();
   clipDialogId = id;
   document.getElementById('clip-heading').textContent = `Audio clip ${clipIndex(id)}`;
+  const stillLoading = isLazyClipPending(id);
   document.getElementById('clip-meta').textContent = [
     fmtDur(clip.dur), formatBytes(estimateImageBytes(clip.data)), audioExtFor(clip).toUpperCase(), clip.name,
+    stillLoading ? 'Loading\u2026' : '',
   ].filter(Boolean).join(' \u00b7 ');
   const problem = document.getElementById('clip-error');
   problem.hidden = true;
-  if (!(window.KSAmr && KSAmr.isAmrClip(clip))) {
+  if (stillLoading) {
+    prioritizeAudioClip(id, { autoplay: false }).catch(() => {
+      if (clipDialogId === id) problem.hidden = false;
+    });
+  } else if (!isAmrClipOrRef(clip)) {
     try { audioUrlSync(id); } catch (e) { problem.hidden = false; }
   }
   renderClipConvUI(id);
   renderVoiceViews();
   show('overlay-clip');
-  if (!(clip.dur > 0)) ensureClipDuration(id).then(() => { if (clipDialogId === id) renderVoiceViews(); });
+  if (!stillLoading && !(clip.dur > 0)) ensureClipDuration(id).then(() => { if (clipDialogId === id) renderVoiceViews(); });
 }
 
 function pauseClipPreview() {
@@ -7100,6 +7445,7 @@ function clipFileName(id) {
 
 async function downloadClip(id) {
   try {
+    if (isLazyClipPending(id)) await prioritizeAudioClip(id, { autoplay: false });
     const url = audioUrlSync(id);
     if (!url) throw new Error('missing');
     const a = document.createElement('a');
@@ -7117,6 +7463,9 @@ async function downloadClip(id) {
 function deleteClip(id) {
   document.querySelectorAll(`#editor-body ks-audio[data-id="${id}"]`).forEach((el) => el.remove());
   voiceStopIf('clip:' + id);
+  lazyAudioBlobs.delete(id);
+  audioLoadFailed.delete(id);
+  if (pendingAutoplayClipId === id) pendingAutoplayClipId = null;
   const oldUrl = audioUrls.get(id);
   if (oldUrl) { URL.revokeObjectURL(oldUrl); audioUrls.delete(id); }
   const oldWavUrl = decodedAmrUrls.get(id);
@@ -7193,7 +7542,10 @@ async function compressSavedClip(id) {
   hide('overlay-clip');
   syncBarSet(`${label} \u00b7 0%`, 0);
   try {
-    const blob = await (await fetch(clip.data)).blob();
+    const blob = isLazyPhotoRef(clip.data)
+      ? (lazyAudioBlobs.get(id) || await prioritizeAudioClip(id, { autoplay: false }))
+      : await (await fetch(clip.data)).blob();
+    if (!blob) throw new Error('missing');
     const out = await compressAudioFile(blob, bps,
       (f) => syncBarSet(`${label} \u00b7 ${Math.round(f * 100)}%`, f),
       () => !editorShowing(targetNoteId) || !editorAudio[id]);
@@ -7817,7 +8169,12 @@ function setupMedia() {
     const vcard = e.target.closest('.video-card[data-id]');
     if (vcard) { e.preventDefault(); openVideo(vcard.dataset.id); return; }
     const tile = e.target.closest('.photo-tile[data-id]');
-    if (tile) { e.preventDefault(); openLightbox(tile.dataset.id); return; }
+    if (tile) {
+      e.preventDefault();
+      prioritizePhotoThumb(tile.dataset.id);
+      openLightbox(tile.dataset.id);
+      return;
+    }
     const chip = e.target.closest('.audio-chip');
     if (!chip || !chip.dataset.id) return;
     e.preventDefault();
@@ -7857,7 +8214,14 @@ function setupMedia() {
   registerMiniPlayer(document.getElementById('clip-player'),
     () => (clipDialogId && editorAudio[clipDialogId] ? 'clip:' + clipDialogId : null),
     () => (clipDialogId && editorAudio[clipDialogId] ? editorAudio[clipDialogId].dur || 0 : 0),
-    () => voiceSourceForClip(clipDialogId));
+    () => {
+      if (!clipDialogId) return null;
+      if (isLazyClipPending(clipDialogId)) {
+        prioritizeAudioClip(clipDialogId, { autoplay: true }).catch(() => {});
+        return null;
+      }
+      return voiceSourceForClip(clipDialogId);
+    });
   registerMiniPlayer(document.getElementById('record-player'),
     () => (Rec.blob ? 'preview' : null),
     () => (Rec.blob ? Rec.dur || 0 : 0),
@@ -8725,6 +9089,20 @@ function init() {
       onInsertIntoNote: (rec, stats, replaceEl, targetNoteId) => {
         const nid = targetNoteId || editingNoteId;
         if (nid && nid === editingNoteId && editorShowing(nid)) {
+          const body = document.getElementById('editor-body');
+          const existing = body && body.querySelector(`ks-file[data-id="${CSS.escape(rec.id)}"]`);
+          if (existing) {
+            existing.setAttribute('data-type', rec.type || 'file');
+            existing.setAttribute('data-name', rec.name || '');
+            existing.setAttribute('data-size', String(rec.size || (stats && stats.bytes) || 0));
+            existing.setAttribute('data-count', String((stats && stats.totalItems) || 0));
+            existing.setAttribute('data-mime', rec.mime || '');
+            if (replaceEl && replaceEl !== existing && replaceEl.parentNode) replaceEl.remove();
+            KSFiles.hydrateInNote(body, editingNoteId);
+            onEditorContentChanged();
+            updateSizeMeter();
+            return;
+          }
           const card = document.createElement('ks-file');
           card.setAttribute('data-id', rec.id);
           card.setAttribute('data-type', rec.type || 'file');
@@ -8733,7 +9111,7 @@ function init() {
           card.setAttribute('data-count', String((stats && stats.totalItems) || 0));
           card.setAttribute('data-mime', rec.mime || '');
           ksInsertUnderTodaySection(card, replaceEl);
-          KSFiles.hydrateInNote(document.getElementById('editor-body'), editingNoteId);
+          KSFiles.hydrateInNote(body, editingNoteId);
           onEditorContentChanged();
           updateSizeMeter();
         } else if (nid) {

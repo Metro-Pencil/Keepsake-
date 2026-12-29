@@ -431,6 +431,12 @@
           }
         } else {
           if (res.ok) {
+            if (o.body !== undefined && (method === 'PUT' || method === 'POST')) {
+              const sentLen = o.body.byteLength || o.body.length || 0;
+              if (sentLen > 0 && root.KSUploadTelemetry && typeof root.KSUploadTelemetry.onBytes === 'function') {
+                root.KSUploadTelemetry.onBytes(sentLen);
+              }
+            }
             if (o.readAs === 'bytes') res._data = new Uint8Array(await res.arrayBuffer());
             else if (o.readAs === 'text') res._data = await res.text();
           } else if (res.status !== 404) {
@@ -464,13 +470,18 @@
   // retried a couple of times before it is reported. Every attempt is signed afresh, and the
   // payload hash travels with the request, so Backblaze itself rejects a body that arrives damaged.
   async function putBytes(key, bytes, sha, onProgress, opts) {
+    const signal = opts && opts.signal;
+    if (signal && signal.aborted) throw abortError();
     const hash = sha || await sha256Hex(bytes);
+    if (signal && signal.aborted) throw abortError();
     let lastErr = null;
     let clockRetried = false;
     for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
+      if (signal && signal.aborted) throw abortError();
       try {
         return await putBytesOnce(key, bytes, hash, onProgress, opts);
       } catch (e) {
+        if ((e && (e.isAbort || e.name === 'AbortError')) || (signal && signal.aborted)) throw abortError();
         lastErr = e;
         if (e.code === 'RequestTimeTooSkewed' && e._gotServerDate && clock.known() && !clockRetried) {
           clockRetried = true;
@@ -482,26 +493,59 @@
         const transient = (e.status && RETRY_STATUS.has(e.status)) || (e.isNetworkError && online && attempt === 0);
         if (!transient || attempt === RETRY_DELAYS_MS.length) throw e;
         if (onProgress) onProgress(0, bytes.length); // the file starts over: so does its progress
-        await sleep(RETRY_DELAYS_MS[attempt]);
+        await sleep(RETRY_DELAYS_MS[attempt], signal);
       }
     }
     throw lastErr;
   }
 
   async function putBytesOnce(key, bytes, sha, onProgress, opts) {
+    const signal = opts && opts.signal;
+    if (signal && signal.aborted) throw abortError();
     const extraHeaders = {};
     if (opts && opts.ifMatch) extraHeaders['If-Match'] = opts.ifMatch;
     if (opts && opts.ifNoneMatch) extraHeaders['If-None-Match'] = opts.ifNoneMatch;
     const req = await prepare('PUT', key, {}, sha, null, extraHeaders);
+    if (signal && signal.aborted) throw abortError();
     return new Promise((resolve, reject) => {
       const xhr = new root.XMLHttpRequest();
+      let abortedBySignal = false;
+      const cleanup = () => {
+        if (signal) signal.removeEventListener('abort', onAbort);
+      };
+      const onAbort = () => {
+        abortedBySignal = true;
+        try { xhr.abort(); } catch (e) {}
+      };
+      if (signal) {
+        if (signal.aborted) { reject(abortError()); return; }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
       xhr.open('PUT', req.url);
       xhr.timeout = Math.max(60000, Math.min(600000, Math.ceil((bytes ? bytes.length : 0) / 20000) * 1000));
       for (const h of Object.keys(req.headers)) xhr.setRequestHeader(h, req.headers[h]);
-      if (onProgress) xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded, e.total); };
+      let lastLoaded = 0;
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable) {
+          const delta = Math.max(0, e.loaded - lastLoaded);
+          lastLoaded = e.loaded;
+          if (delta > 0 && root.KSUploadTelemetry && typeof root.KSUploadTelemetry.onBytes === 'function') {
+            root.KSUploadTelemetry.onBytes(delta);
+          }
+          if (onProgress) onProgress(e.loaded, e.total);
+        }
+      };
       xhr.onload = () => {
+        cleanup();
         const gotDate = noteServerDate(xhr.getResponseHeader('Date'));
-        if (xhr.status >= 200 && xhr.status < 300) { resolve(); return; }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          const totalLen = bytes ? (bytes.byteLength || bytes.length || 0) : 0;
+          const rem = Math.max(0, totalLen - lastLoaded);
+          if (rem > 0 && root.KSUploadTelemetry && typeof root.KSUploadTelemetry.onBytes === 'function') {
+            root.KSUploadTelemetry.onBytes(rem);
+          }
+          resolve(); return;
+        }
         let code = '';
         let message = '';
         try {
@@ -514,9 +558,9 @@
         err._gotServerDate = gotDate;
         reject(err);
       };
-      xhr.onerror = () => reject(networkError());
-      xhr.ontimeout = () => reject(networkError());
-      xhr.onabort = () => reject(networkError());
+      xhr.onerror = () => { cleanup(); reject(abortedBySignal ? abortError() : networkError()); };
+      xhr.ontimeout = () => { cleanup(); reject(abortedBySignal ? abortError() : networkError()); };
+      xhr.onabort = () => { cleanup(); reject(abortedBySignal || (signal && signal.aborted) ? abortError() : networkError()); };
       xhr.send(bytes);
     });
   }

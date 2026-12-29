@@ -37,6 +37,21 @@
   let itemsById = new Map();
   let wired = false;
   let busyUpload = false;
+  let activeUploadCtrl = null;
+  const PART_CONCURRENCY = 6; // 6 parallel 8 MB chunk uploads -> saturates mobile/fiber bandwidth
+  const FILE_CONCURRENCY = 3; // up to 3 files simultaneously in multi-file/folder batches
+
+  function isAbortErr(e) {
+    return !!(e && (e.isAbort || e.name === 'AbortError'));
+  }
+
+  function cancelUpload() {
+    if (activeUploadCtrl && !activeUploadCtrl.signal.aborted) {
+      activeUploadCtrl.abort();
+      return true;
+    }
+    return false;
+  }
   let viewerBlobUrl = null;
   let viewerCurrentFile = null;
   let browserRootFolderId = null;
@@ -374,6 +389,16 @@
         for (const id of staleIds) itemsById.delete(id);
         await metaDeleteMany(staleIds).catch(() => {});
       }
+      if (fetched.length || staleIds.length) {
+        const body = el('editor-body');
+        if (body && body.querySelector('ks-file')) {
+          const nid = typeof getCurrentNoteIdCb === 'function' ? getCurrentNoteIdCb() : null;
+          hydrateInNote(body, nid);
+        }
+        if (browserCurrentFolderId && el('overlay-folder-browser') && !el('overlay-folder-browser').classList.contains('hidden')) {
+          renderFolderBrowser();
+        }
+      }
       return true;
     } catch (e) {
       return false;
@@ -416,6 +441,25 @@
     }
     const created = await createFolderRec(clean, parentId, noteId);
     return created.id;
+  }
+
+  function findExistingFile(name, size, parentId) {
+    const pid = parentId || null;
+    const targetSize = Number(size || 0);
+    for (const r of itemsById.values()) {
+      if (
+        r &&
+        r.type === 'file' &&
+        (r.parentId || null) === pid &&
+        r.name === name &&
+        Number(r.size || 0) === targetSize &&
+        Array.isArray(r.parts) &&
+        r.parts.length > 0
+      ) {
+        return r;
+      }
+    }
+    return null;
   }
 
   function folderStats(folderId) {
@@ -499,17 +543,24 @@
   /* ------------------------------------------------------------ uploads */
 
   function setProgressUI(label, pct, show) {
+    let displayLabel = label || 'Uploading…';
+    if (show && root.KeepAwake && typeof root.KeepAwake.isActive === 'function' && root.KeepAwake.isActive() && !displayLabel.includes('Screen')) {
+      displayLabel += ' · Screen on';
+    }
     const act = el('editor-activity');
     const actLabel = el('editor-activity-label');
     const actFill = el('editor-activity-fill');
+    const actCancel = el('editor-activity-cancel');
     if (act && actLabel) {
       if (show) {
         act.classList.add('show');
-        actLabel.textContent = label || 'Uploading…';
+        actLabel.textContent = displayLabel;
         if (actFill) actFill.style.width = Math.max(0, Math.min(100, Math.round(pct * 100))) + '%';
+        if (actCancel) actCancel.hidden = !busyUpload;
       } else if (!el('files-folder-upload-bar') || el('files-folder-upload-bar').classList.contains('hidden')) {
         act.classList.remove('show');
         if (actFill) actFill.style.width = '0%';
+        if (actCancel) actCancel.hidden = true;
       }
     }
     const bar = el('files-folder-upload-bar');
@@ -518,13 +569,21 @@
     if (bar && lbl && fill) {
       bar.classList.toggle('hidden', !show);
       if (show) {
-        lbl.textContent = label || 'Uploading…';
+        lbl.textContent = displayLabel;
         fill.style.width = Math.max(0, Math.min(100, Math.round(pct * 100))) + '%';
       }
     }
   }
 
-  async function uploadOneFile(file, parentId, noteId, onProgress) {
+  function fmtSpeed(bytesPerSec) {
+    if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return '';
+    return fmtBytes(bytesPerSec) + '/s';
+  }
+
+  async function uploadOneFile(file, parentId, noteId, onProgress, opts) {
+    const o = opts || {};
+    const signal = o.signal || null;
+    if (signal && signal.aborted) { const e = new Error('Upload cancelled'); e.isAbort = true; e.name = 'AbortError'; throw e; }
     if (file.size > MAX_FILE_BYTES) {
       throw new Error(file.name + ' is larger than 2 GB.');
     }
@@ -534,57 +593,110 @@
     const kind = kindOf(mime, file.name);
     const totalBytes = Math.max(1, file.size);
     const partCount = Math.max(1, Math.ceil(file.size / CHUNK_BYTES));
-    const parts = [];
+    const parts = new Array(partCount);
+    const partLoaded = new Float64Array(partCount);
+    const uploadedKeys = [];
+    const maxWorkers = Math.max(1, Math.min(o.partConcurrency || PART_CONCURRENCY, partCount));
 
-    for (let p = 0; p < partCount; p++) {
-      const start = p * CHUNK_BYTES;
-      const end = Math.min(file.size, start + CHUNK_BYTES);
-      const slice = await file.slice(start, end);
-      const buf = await slice.arrayBuffer();
-      const bytes = new Uint8Array(buf);
-      const sha = await B.sha256Hex(bytes);
-      const key = partKey(id, p);
-      await B.putBytes(key, bytes, sha, (loaded) => {
-        if (onProgress) onProgress((start + loaded) / totalBytes);
-      });
-      await B.verifyStored(key, bytes.length);
-      parts.push({ key, n: bytes.length, h: sha });
-    }
-
-    let thumbKey = null;
-    if (kind === 'image' && !/\.svg$/i.test(file.name)) {
-      const thSrc = file._isNativePicked ? await file.loadBlob() : file;
-      const thBlob = await makeImageThumbBlob(thSrc);
-      if (thBlob && thBlob.size > 0) {
-        const thBytes = new Uint8Array(await thBlob.arrayBuffer());
-        const thSha = await B.sha256Hex(thBytes);
-        thumbKey = thumbKeyFor(id);
-        await B.putBytes(thumbKey, thBytes, thSha);
-        await blobCachePut('thumb:' + id, thBlob, 'thumb');
-      }
-    }
-
-    const now = Date.now();
-    const rec = {
-      id,
-      type: 'file',
-      name: file.name,
-      parentId: parentId || null,
-      noteId: noteId || null,
-      mime,
-      size: file.size,
-      parts,
-      ...(thumbKey ? { thumbKey } : {}),
-      createdAt: now,
-      updatedAt: now,
+    const startedAt = Date.now();
+    let lastEmitAt = 0;
+    const emitProgress = (force) => {
+      if (!onProgress) return;
+      const now = Date.now();
+      if (!force && now - lastEmitAt < 120) return;
+      lastEmitAt = now;
+      let sum = 0;
+      for (let i = 0; i < partCount; i++) sum += partLoaded[i];
+      const elapsedSec = Math.max(0.15, (now - startedAt) / 1000);
+      onProgress(Math.min(1, sum / totalBytes), sum / elapsedSec, sum);
     };
-    await saveMetaToB2(rec);
 
-    if (file.size <= 20 * 1024 * 1024) {
-      const cacheSrc = file._isNativePicked ? await file.loadBlob() : file;
-      await blobCachePut('file:' + id, cacheSrc, 'file');
+    let nextPart = 0;
+    let firstErr = null;
+    try {
+      const worker = async () => {
+        while (!firstErr) {
+          if (signal && signal.aborted) {
+            const e = new Error('Upload cancelled'); e.isAbort = true; e.name = 'AbortError';
+            firstErr = e;
+            return;
+          }
+          const p = nextPart++;
+          if (p >= partCount) return;
+          const start = p * CHUNK_BYTES;
+          const end = Math.min(file.size, start + CHUNK_BYTES);
+          const slice = await file.slice(start, end);
+          const buf = await slice.arrayBuffer();
+          if (signal && signal.aborted) {
+            const e = new Error('Upload cancelled'); e.isAbort = true; e.name = 'AbortError';
+            firstErr = e;
+            return;
+          }
+          const bytes = new Uint8Array(buf);
+          const sha = await B.sha256Hex(bytes);
+          const key = partKey(id, p);
+          // Backblaze B2 cryptographically verifies x-amz-content-sha256 on every PUT,
+          // so 6 concurrent PUTs saturate bandwidth without extra per-chunk HEAD stalls.
+          await B.putBytes(key, bytes, sha, (loaded) => {
+            partLoaded[p] = loaded;
+            emitProgress(false);
+          }, { signal });
+          partLoaded[p] = bytes.length;
+          uploadedKeys.push(key);
+          parts[p] = { key, n: bytes.length, h: sha };
+          emitProgress(true);
+        }
+      };
+
+      await Promise.all(Array.from({ length: maxWorkers }, () => worker().catch((e) => {
+        if (!firstErr) firstErr = e;
+      })));
+      if (firstErr) throw firstErr;
+      if (signal && signal.aborted) { const e = new Error('Upload cancelled'); e.isAbort = true; e.name = 'AbortError'; throw e; }
+
+      let thumbKey = null;
+      if (kind === 'image' && !/\.svg$/i.test(file.name)) {
+        const thSrc = file._isNativePicked ? await file.loadBlob() : file;
+        const thBlob = await makeImageThumbBlob(thSrc);
+        if (thBlob && thBlob.size > 0 && !(signal && signal.aborted)) {
+          const thBytes = new Uint8Array(await thBlob.arrayBuffer());
+          const thSha = await B.sha256Hex(thBytes);
+          thumbKey = thumbKeyFor(id);
+          await B.putBytes(thumbKey, thBytes, thSha, null, { signal });
+          uploadedKeys.push(thumbKey);
+          await blobCachePut('thumb:' + id, thBlob, 'thumb');
+        }
+      }
+      if (signal && signal.aborted) { const e = new Error('Upload cancelled'); e.isAbort = true; e.name = 'AbortError'; throw e; }
+
+      const now = Date.now();
+      const rec = {
+        id,
+        type: 'file',
+        name: file.name,
+        parentId: parentId || null,
+        noteId: noteId || null,
+        mime,
+        size: file.size,
+        parts,
+        ...(thumbKey ? { thumbKey } : {}),
+        createdAt: now,
+        updatedAt: now,
+      };
+      await saveMetaToB2(rec);
+
+      if (file.size <= 20 * 1024 * 1024) {
+        const cacheSrc = file._isNativePicked ? await file.loadBlob() : file;
+        await blobCachePut('file:' + id, cacheSrc, 'file');
+      }
+      return rec;
+    } catch (e) {
+      // Best-effort cleanup of partially uploaded chunks so cancelled/failed uploads don't waste bucket space
+      if (uploadedKeys.length) {
+        Promise.all(uploadedKeys.map((k) => B.deleteObject(k).catch(() => {}))).catch(() => {});
+      }
+      throw e;
     }
-    return rec;
   }
 
   async function uploadFilesForNote(fileList, preserveFolders, targetFolderId, noteId) {
@@ -604,12 +716,20 @@
     }
 
     busyUpload = true;
+    if (root.KeepAwake) {
+      root.KeepAwake.acquire();
+      if (typeof root.KeepAwake.syncUploadHold === 'function') root.KeepAwake.syncUploadHold();
+    }
+    const ctrl = new AbortController();
+    activeUploadCtrl = ctrl;
+    const signal = ctrl.signal;
     const insertedRecs = [];
     const totalFiles = files.length;
+    const totalBatchBytes = Math.max(1, files.reduce((n, f) => n + (f.size || 0), 0));
     const createdRootFolders = new Map();
     const isInNote = !targetFolderId && typeof onCreatePlaceholderCb === 'function';
 
-    // Immediately create inline placeholders in the note body (under today's top date section)
+    // Immediately create inline placeholders in the note body with instant Cancel buttons
     const filePlaceholders = new Map();
     let folderPh = null;
     if (isInNote) {
@@ -622,6 +742,7 @@
           name: folderName,
           status: `Uploading 0 / ${totalFiles} files…`,
           pct: 0,
+          onCancel: cancelUpload,
         });
       } else {
         for (const f of files) {
@@ -631,15 +752,36 @@
             name: f.name,
             status: `Waiting… (${fmtBytes(f.size)})`,
             pct: 0,
+            onCancel: cancelUpload,
           });
           filePlaceholders.set(f, ph);
         }
       }
     }
 
+    let uploadedNow = 0;
+    let skippedCount = 0;
+    const refreshRootFoldersInNote = () => {
+      if (!preserveFolders || targetFolderId || typeof onInsertIntoNoteCb !== 'function') return;
+      for (const rootFolder of createdRootFolders.values()) {
+        if (!rootFolder) continue;
+        const stats = folderStats(rootFolder.id);
+        onInsertIntoNoteCb(rootFolder, stats, null, noteId);
+      }
+    };
+
     try {
-      let doneFiles = 0;
-      for (const f of files) {
+      // Sync latest B2 file metadata so previously uploaded files from before a restart are detected accurately
+      if (folderPh) folderPh.update('Checking already uploaded files…', 0.01);
+      setProgressUI('Checking already uploaded files…', 0.01, true);
+      await syncMetaFromB2().catch(() => {});
+      if (signal.aborted) { const e = new Error('Upload cancelled'); e.isAbort = true; e.name = 'AbortError'; throw e; }
+
+      // Pre-create (or reuse existing) folder hierarchy sequentially so concurrent workers don't race
+      const parentIds = new Array(totalFiles);
+      for (let idx = 0; idx < totalFiles; idx++) {
+        if (signal.aborted) { const e = new Error('Upload cancelled'); e.isAbort = true; e.name = 'AbortError'; throw e; }
+        const f = files[idx];
         let parentId = targetFolderId || null;
         if (preserveFolders && f.webkitRelativePath) {
           const segs = f.webkitRelativePath.split('/').filter(Boolean);
@@ -654,60 +796,180 @@
             }
           }
         }
-        const ph = filePlaceholders.get(f);
-        if (ph) ph.update(`Uploading 0% · ${fmtBytes(f.size)}`, 0.02);
-        if (folderPh) folderPh.update(`Uploading ${doneFiles + 1} / ${totalFiles} · ${f.name}`, doneFiles / totalFiles);
-        setProgressUI(`Uploading ${doneFiles + 1}/${totalFiles}: ${f.name}`, doneFiles / totalFiles, true);
-
-        const rec = await uploadOneFile(f, parentId, noteId, (frac) => {
-          const pctInt = Math.round(frac * 100);
-          if (ph) ph.update(`Uploading ${pctInt}% · ${fmtBytes(Math.round(f.size * frac))} / ${fmtBytes(f.size)}`, frac);
-          if (folderPh) folderPh.update(`Uploading ${doneFiles + 1} / ${totalFiles} (${Math.round(((doneFiles + frac) / totalFiles) * 100)}%) · ${f.name}`, (doneFiles + frac) / totalFiles);
-          setProgressUI(`Uploading ${doneFiles + 1}/${totalFiles}: ${f.name}`, (doneFiles + frac) / totalFiles, true);
-        });
-
-        if (!preserveFolders && !targetFolderId) {
-          insertedRecs.push(rec);
-          if (typeof onInsertIntoNoteCb === 'function') {
-            onInsertIntoNoteCb(rec, null, ph ? ph.el : null, noteId);
-          }
-          if (ph) ph.remove();
-        }
-        doneFiles++;
+        parentIds[idx] = parentId;
       }
 
+      // Immediately save/attach the root folder into the note so even if the app restarts mid-upload,
+      // every completed file is already linked and preserved in the note.
+      if (preserveFolders && !targetFolderId && createdRootFolders.size > 0) {
+        refreshRootFoldersInNote();
+      }
+
+      const fileLoadedBytes = new Float64Array(totalFiles);
+      const missingIndices = [];
+      let doneFiles = 0;
+      for (let idx = 0; idx < totalFiles; idx++) {
+        const f = files[idx];
+        const existing = findExistingFile(f.name, f.size, parentIds[idx]);
+        if (existing) {
+          skippedCount++;
+          doneFiles++;
+          fileLoadedBytes[idx] = f.size || 0;
+          if (!preserveFolders && !targetFolderId) {
+            insertedRecs.push(existing);
+            const ph = filePlaceholders.get(f);
+            if (typeof onInsertIntoNoteCb === 'function') {
+              onInsertIntoNoteCb(existing, null, ph ? ph.el : null, noteId);
+            }
+            if (ph) ph.remove();
+          }
+        } else {
+          missingIndices.push(idx);
+        }
+      }
+
+      if (missingIndices.length === 0) {
+        if (preserveFolders && !targetFolderId) {
+          for (const rootFolder of createdRootFolders.values()) {
+            if (!rootFolder) continue;
+            insertedRecs.push(rootFolder);
+            const stats = folderStats(rootFolder.id);
+            if (typeof onInsertIntoNoteCb === 'function') {
+              onInsertIntoNoteCb(rootFolder, stats, null, noteId);
+            }
+          }
+        }
+        if (folderPh) folderPh.remove();
+        say(`All ${totalFiles} file${totalFiles === 1 ? '' : 's'} already uploaded — nothing missing.`);
+        if (browserCurrentFolderId && el('overlay-folder-browser') && !el('overlay-folder-browser').classList.contains('hidden')) {
+          renderFolderBrowser();
+        }
+        return insertedRecs;
+      }
+
+      const missingLoadedBytes = new Float64Array(missingIndices.length);
+      const batchStartAt = Date.now();
+      let nextQueuePos = 0;
+      let firstErr = null;
+      const fileWorkers = Math.min(missingIndices.length, missingIndices.length === 1 ? 1 : FILE_CONCURRENCY);
+      const perFileParts = fileWorkers === 1 ? PART_CONCURRENCY : Math.max(2, Math.ceil(PART_CONCURRENCY / fileWorkers));
+
+      const updateBatchProgress = (activeName) => {
+        let totalSum = 0;
+        for (let i = 0; i < totalFiles; i++) totalSum += fileLoadedBytes[i];
+        let sessionSum = 0;
+        for (let i = 0; i < missingLoadedBytes.length; i++) sessionSum += missingLoadedBytes[i];
+        const frac = Math.min(1, totalSum / totalBatchBytes);
+        const rawBps = sessionSum / Math.max(0.15, (Date.now() - batchStartAt) / 1000);
+        const speed = fmtSpeed(rawBps > 0 ? rawBps : (root.KSUploadTelemetry ? root.KSUploadTelemetry.currentBps() : 0));
+        const speedSuffix = speed ? ` · ${speed}` : '';
+        const prefix = skippedCount > 0 ? `Resuming (${skippedCount} saved) ` : 'Uploading ';
+        if (folderPh) {
+          folderPh.update(`${prefix}${doneFiles}/${totalFiles} (${Math.round(frac * 100)}%)${speedSuffix} · ${activeName}`, frac);
+        }
+        setProgressUI(`${prefix}${Math.min(doneFiles + 1, totalFiles)}/${totalFiles} (${Math.round(frac * 100)}%)${speedSuffix}: ${activeName}`, frac, true);
+      };
+
+      const fileWorker = async () => {
+        while (!firstErr) {
+          if (signal.aborted) {
+            const e = new Error('Upload cancelled'); e.isAbort = true; e.name = 'AbortError';
+            firstErr = e;
+            return;
+          }
+          const qPos = nextQueuePos++;
+          if (qPos >= missingIndices.length) return;
+          const idx = missingIndices[qPos];
+          const f = files[idx];
+          const parentId = parentIds[idx];
+          const ph = filePlaceholders.get(f);
+          if (ph) ph.update(`Uploading 0% · ${fmtBytes(f.size)}`, 0.02);
+          updateBatchProgress(f.name);
+
+          const rec = await uploadOneFile(f, parentId, noteId, (frac, bps, loadedBytes) => {
+            const loaded = loadedBytes != null ? loadedBytes : Math.round(f.size * frac);
+            fileLoadedBytes[idx] = loaded;
+            missingLoadedBytes[qPos] = loaded;
+            const pctInt = Math.round(frac * 100);
+            const spd = fmtSpeed(bps);
+            if (ph) ph.update(`Uploading ${pctInt}%${spd ? ' · ' + spd : ''} · ${fmtBytes(Math.round(f.size * frac))} / ${fmtBytes(f.size)}`, frac);
+            updateBatchProgress(f.name);
+          }, { signal, partConcurrency: perFileParts });
+
+          fileLoadedBytes[idx] = f.size || 0;
+          missingLoadedBytes[qPos] = f.size || 0;
+          uploadedNow++;
+          if (!preserveFolders && !targetFolderId) {
+            insertedRecs.push(rec);
+            if (typeof onInsertIntoNoteCb === 'function') {
+              onInsertIntoNoteCb(rec, null, ph ? ph.el : null, noteId);
+            }
+            if (ph) ph.remove();
+          }
+          doneFiles++;
+          updateBatchProgress(f.name);
+        }
+      };
+
+      await Promise.all(Array.from({ length: fileWorkers }, () => fileWorker().catch((e) => {
+        if (!firstErr) firstErr = e;
+      })));
+      if (firstErr) throw firstErr;
+
       if (preserveFolders && !targetFolderId) {
-        let usedPh = false;
         for (const rootFolder of createdRootFolders.values()) {
           if (!rootFolder) continue;
           insertedRecs.push(rootFolder);
           const stats = folderStats(rootFolder.id);
           if (typeof onInsertIntoNoteCb === 'function') {
-            onInsertIntoNoteCb(rootFolder, stats, (!usedPh && folderPh) ? folderPh.el : null, noteId);
-            usedPh = true;
+            onInsertIntoNoteCb(rootFolder, stats, null, noteId);
           }
         }
         if (folderPh) folderPh.remove();
       }
 
-      say(preserveFolders && createdRootFolders.size
-        ? `Saved folder (${totalFiles} file${totalFiles === 1 ? '' : 's'}) to note.`
-        : `Saved ${totalFiles} file${totalFiles === 1 ? '' : 's'} to note.`);
+      if (skippedCount > 0) {
+        say(`Uploaded ${uploadedNow} remaining file${uploadedNow === 1 ? '' : 's'} (${skippedCount} already saved).`);
+      } else {
+        say(preserveFolders && createdRootFolders.size
+          ? `Saved folder (${totalFiles} file${totalFiles === 1 ? '' : 's'}) to note.`
+          : `Saved ${totalFiles} file${totalFiles === 1 ? '' : 's'} to note.`);
+      }
 
-      if (browserCurrentFolderId && !el('overlay-folder-browser').classList.contains('hidden')) {
+      if (browserCurrentFolderId && el('overlay-folder-browser') && !el('overlay-folder-browser').classList.contains('hidden')) {
         renderFolderBrowser();
       }
       return insertedRecs;
     } catch (e) {
+      if (preserveFolders && !targetFolderId && (uploadedNow > 0 || skippedCount > 0)) {
+        refreshRootFoldersInNote();
+      }
+      if (isAbortErr(e) || signal.aborted) {
+        if (folderPh && !folderPh.isDone()) folderPh.remove();
+        for (const ph of filePlaceholders.values()) {
+          if (ph && !ph.isDone()) ph.remove();
+        }
+        say(uploadedNow > 0
+          ? `Upload cancelled (${uploadedNow} file${uploadedNow === 1 ? '' : 's'} saved — re-upload folder to resume).`
+          : 'Upload cancelled.');
+        return insertedRecs;
+      }
       const msg = e && e.message ? e.message : 'Upload failed';
       if (folderPh) folderPh.fail(msg);
       for (const ph of filePlaceholders.values()) {
         if (ph && !ph.isDone()) ph.fail(msg);
       }
-      say('Upload failed: ' + msg);
+      say(uploadedNow > 0
+        ? `Upload interrupted (${uploadedNow} saved — re-upload folder to resume): ${msg}`
+        : ('Upload failed: ' + msg));
       return insertedRecs;
     } finally {
+      if (activeUploadCtrl === ctrl) activeUploadCtrl = null;
       busyUpload = false;
+      if (root.KeepAwake) {
+        root.KeepAwake.release();
+        if (typeof root.KeepAwake.syncUploadHold === 'function') root.KeepAwake.syncUploadHold();
+      }
       setProgressUI('', 0, false);
     }
   }
@@ -982,6 +1244,142 @@
     return trail;
   }
 
+  const naturalCmp = (a, b) => String(a || '').localeCompare(String(b || ''), undefined, { numeric: true, sensitivity: 'base' });
+
+  // Collects images grouped by subfolder (each subfolder gets its own dedicated section so images
+  // from different subfolders never mix, ordered naturally as you scroll down).
+  function collectFolderImageSections(rootFolderId) {
+    const sections = [];
+    const rootRec = itemsById.get(rootFolderId);
+    if (!rootRec) return sections;
+
+    const walk = (fid, relParts, isRoot) => {
+      const directImages = [];
+      const childFolders = [];
+      for (const r of itemsById.values()) {
+        if (r.parentId !== fid) continue;
+        if (r.type === 'folder') {
+          childFolders.push(r);
+        } else {
+          const kind = kindOf(guessMime(r.name, r.mime), r.name);
+          if (kind === 'image') directImages.push(r);
+        }
+      }
+      directImages.sort((a, b) => naturalCmp(a.name, b.name));
+      childFolders.sort((a, b) => naturalCmp(a.name, b.name));
+
+      if (directImages.length) {
+        sections.push({
+          folderId: fid,
+          title: isRoot ? rootRec.name : relParts.join(' / '),
+          isRoot,
+          images: directImages,
+        });
+      }
+      for (const sub of childFolders) {
+        walk(sub.id, relParts.concat(sub.name), false);
+      }
+    };
+
+    walk(rootFolderId, [], true);
+    return sections;
+  }
+
+  function renderImageSectionsHtml(sections) {
+    if (!sections || !sections.length) return '';
+    return '<div class="ks-fg-sections">' + sections.map((sec) => {
+      const cnt = sec.images.length;
+      const tiles = sec.images.map((r) => (
+        `<button type="button" class="photo-tile is-loading ks-fg-tile" data-file-id="${escapeHtml(r.id)}" title="${escapeHtml(r.name)}" aria-label="${escapeHtml(r.name)}">` +
+          `<img alt="${escapeHtml(r.name)}">` +
+          `<span class="photo-size">${escapeHtml(fmtBytes(r.size))}</span>` +
+        `</button>`
+      )).join('');
+      return (
+        `<section class="ks-fg-section" data-section-folder="${escapeHtml(sec.folderId)}">` +
+          `<div class="ks-fg-sec-head" data-folder-id="${escapeHtml(sec.folderId)}" title="Open subfolder">` +
+            `<span class="ks-fg-sec-title">${iconSvg('folder')}<span>${escapeHtml(sec.title)}</span></span>` +
+            `<span class="ks-fg-sec-count">${cnt} photo${cnt === 1 ? '' : 's'}</span>` +
+          `</div>` +
+          `<div class="ks-fg-grid">${tiles}</div>` +
+        `</section>`
+      );
+    }).join('') + '</div>';
+  }
+
+  // Concurrency-capped lazy thumbnail loader for .ks-fg-tile elements so scrolling through large
+  // multi-subfolder photo galleries stays silky smooth.
+  const thumbQueue = [];
+  let thumbInFlight = 0;
+  const MAX_THUMB_CONC = 4;
+
+  function pumpThumbQueue() {
+    while (thumbInFlight < MAX_THUMB_CONC && thumbQueue.length > 0) {
+      const tile = thumbQueue.shift();
+      if (!tile || !tile.isConnected || tile._ksThumbDone) continue;
+      const fid = tile.getAttribute('data-file-id');
+      const rec = fid ? itemsById.get(fid) : null;
+      if (!rec) { tile.classList.remove('is-loading'); continue; }
+      tile._ksThumbDone = true;
+      thumbInFlight++;
+      const loader = rec.thumbKey
+        ? downloadThumbBlob(rec).then((b) => b || downloadFileBlob(rec))
+        : downloadFileBlob(rec);
+      loader.then((blob) => {
+        if (!blob || !tile.isConnected) {
+          if (tile.isConnected) { tile.classList.remove('is-loading'); tile.classList.add('is-error'); }
+          return;
+        }
+        const img = tile.querySelector('img');
+        if (!img) return;
+        const url = URL.createObjectURL(blob);
+        const revokeUrl = () => { try { URL.revokeObjectURL(url); } catch (e) {} };
+        img.onload = () => { revokeUrl(); tile.classList.remove('is-loading'); };
+        img.onerror = () => { revokeUrl(); tile.classList.remove('is-loading'); tile.classList.add('is-error'); };
+        img.src = url;
+      }).catch(() => {
+        if (tile.isConnected) { tile.classList.remove('is-loading'); tile.classList.add('is-error'); }
+      }).finally(() => {
+        thumbInFlight--;
+        pumpThumbQueue();
+      });
+    }
+  }
+
+  let tileObserver = null;
+  function observePhotoTiles(container) {
+    if (!container) return;
+    const tiles = container.querySelectorAll('.ks-fg-tile[data-file-id]');
+    if (!tiles.length) return;
+    if (typeof root.IntersectionObserver === 'function') {
+      if (!tileObserver) {
+        tileObserver = new root.IntersectionObserver((entries) => {
+          for (const ent of entries) {
+            if (!ent.isIntersecting) continue;
+            const tile = ent.target;
+            tileObserver.unobserve(tile);
+            if (!tile._ksThumbQueued) {
+              tile._ksThumbQueued = true;
+              thumbQueue.push(tile);
+              pumpThumbQueue();
+            }
+          }
+        }, { rootMargin: '260px 0px' });
+      }
+      tiles.forEach((t) => {
+        if (!t._ksThumbQueued && !t._ksThumbDone) tileObserver.observe(t);
+      });
+    } else {
+      tiles.forEach((t) => {
+        if (!t._ksThumbQueued && !t._ksThumbDone) {
+          t._ksThumbQueued = true;
+          thumbQueue.push(t);
+        }
+      });
+      pumpThumbQueue();
+    }
+  }
+
   function renderFolderBrowser() {
     const titleEl = el('folder-browser-title');
     const crumbsEl = el('folder-browser-breadcrumbs');
@@ -1002,15 +1400,22 @@
     }
     children.sort((a, b) => {
       if (a.type !== b.type) return a.type === 'folder' ? -1 : 1;
-      return String(a.name || '').localeCompare(String(b.name || ''));
+      return naturalCmp(a.name, b.name);
     });
 
-    if (!children.length) {
+    const imageSections = collectFolderImageSections(browserCurrentFolderId);
+    const nonImageItems = children.filter((r) => {
+      if (r.type === 'folder') return true;
+      return kindOf(guessMime(r.name, r.mime), r.name) !== 'image';
+    });
+
+    if (!children.length && !imageSections.length) {
+      gridEl.classList.remove('has-sections');
       gridEl.innerHTML = '<div class="files-empty">This folder is empty.</div>';
       return;
     }
 
-    gridEl.innerHTML = children.map((r) => {
+    const listHtml = nonImageItems.length ? '<div class="fb-sub-list">' + nonImageItems.map((r) => {
       if (r.type === 'folder') {
         const st = folderStats(r.id);
         return `
@@ -1040,27 +1445,11 @@
             <button type="button" class="files-act-btn danger" data-act="delete" title="Delete">Delete</button>
           </div>
         </div>`;
-    }).join('');
+    }).join('') + '</div>' : '';
 
-    // Lazily load compact thumbnails for image items inside the open folder
-    for (const r of children) {
-      if (r.type === 'file' && r.thumbKey) {
-        downloadThumbBlob(r).then((blob) => {
-          if (!blob) return;
-          const th = doc().getElementById('fbt-' + r.id);
-          if (!th) return;
-          const url = URL.createObjectURL(blob);
-          const img = doc().createElement('img');
-          const revokeUrl = () => { try { URL.revokeObjectURL(url); } catch (e) {} };
-          img.onload = revokeUrl;
-          img.onerror = revokeUrl;
-          img.alt = '';
-          img.src = url;
-          th.innerHTML = '';
-          th.appendChild(img);
-        }).catch(() => {});
-      }
-    }
+    gridEl.classList.add('has-sections');
+    gridEl.innerHTML = renderImageSectionsHtml(imageSections) + listHtml;
+    observePhotoTiles(gridEl);
   }
 
   /* ------------------------------------------------------------ Inline Note Hydration */
@@ -1087,60 +1476,107 @@
       node.setAttribute('contenteditable', 'false');
       node.setAttribute('data-type', type);
       node.setAttribute('data-name', name);
-      node.className = 'ks-file-card ' + (type === 'folder' ? 'is-folder' : 'is-file');
-      node.innerHTML = `
-        <span class="ks-fc-icon">${iconSvg(kind)}</span>
-        <span class="ks-fc-info">
-          <span class="ks-fc-name">${escapeHtml(name)}</span>
-          <span class="ks-fc-meta">${escapeHtml(metaLabel)}</span>
-        </span>
-        <button type="button" class="ks-fc-remove" data-ks-fc-remove="${escapeHtml(id)}" aria-label="Remove attachment" title="Remove">×</button>
-      `;
+      if (stats) {
+        node.setAttribute('data-count', String(stats.totalItems));
+        node.setAttribute('data-size', String(stats.bytes));
+      }
 
-      // Bind thumbnail preview if image file
-      if (type === 'file' && rec && rec.thumbKey) {
-        downloadThumbBlob(rec).then((blob) => {
-          if (!blob || !node.isConnected) return;
-          const ic = node.querySelector('.ks-fc-icon');
-          if (!ic) return;
-          const url = URL.createObjectURL(blob);
-          const img = doc().createElement('img');
-          const revokeUrl = () => { try { URL.revokeObjectURL(url); } catch (e) {} };
-          img.onload = revokeUrl;
-          img.onerror = revokeUrl;
-          img.alt = '';
-          img.className = 'ks-fc-thumb';
-          img.src = url;
-          ic.innerHTML = '';
-          ic.appendChild(img);
-        }).catch(() => {});
+      const imageSections = (type === 'folder' && rec) ? collectFolderImageSections(id) : [];
+
+      if (type === 'folder' && imageSections.length > 0) {
+        node.className = 'ks-file-card is-folder has-gallery';
+        node.innerHTML =
+          `<div class="ks-fg-head" data-ks-fg-browse="${escapeHtml(id)}">` +
+            `<span class="ks-fc-icon">${iconSvg('folder')}</span>` +
+            `<span class="ks-fc-info">` +
+              `<span class="ks-fc-name">${escapeHtml(name)}</span>` +
+              `<span class="ks-fc-meta">${escapeHtml(metaLabel)}</span>` +
+            `</span>` +
+            `<button type="button" class="ks-fc-remove" data-ks-fc-remove="${escapeHtml(id)}" aria-label="Remove attachment" title="Remove">×</button>` +
+          `</div>` +
+          renderImageSectionsHtml(imageSections);
+        observePhotoTiles(node);
+      } else {
+        node.className = 'ks-file-card ' + (type === 'folder' ? 'is-folder' : 'is-file');
+        node.innerHTML = `
+          <span class="ks-fc-icon">${iconSvg(kind)}</span>
+          <span class="ks-fc-info">
+            <span class="ks-fc-name">${escapeHtml(name)}</span>
+            <span class="ks-fc-meta">${escapeHtml(metaLabel)}</span>
+          </span>
+          <button type="button" class="ks-fc-remove" data-ks-fc-remove="${escapeHtml(id)}" aria-label="Remove attachment" title="Remove">×</button>
+        `;
+
+        // Bind thumbnail preview if single image file
+        if (type === 'file' && rec && rec.thumbKey) {
+          downloadThumbBlob(rec).then((blob) => {
+            if (!blob || !node.isConnected) return;
+            const ic = node.querySelector('.ks-fc-icon');
+            if (!ic) return;
+            const url = URL.createObjectURL(blob);
+            const img = doc().createElement('img');
+            const revokeUrl = () => { try { URL.revokeObjectURL(url); } catch (e) {} };
+            img.onload = revokeUrl;
+            img.onerror = revokeUrl;
+            img.alt = '';
+            img.className = 'ks-fc-thumb';
+            img.src = url;
+            ic.innerHTML = '';
+            ic.appendChild(img);
+          }).catch(() => {});
+        }
       }
 
       if (!node._ksFileBound) {
         node._ksFileBound = true;
         node.addEventListener('click', (ev) => {
+          const curId = node.getAttribute('data-id') || '';
+          const curType = node.getAttribute('data-type') || 'file';
+          const curName = node.getAttribute('data-name') || (curType === 'folder' ? 'Folder' : 'File');
+
           const rmBtn = ev.target.closest('[data-ks-fc-remove]');
           if (rmBtn) {
             ev.preventDefault();
             ev.stopPropagation();
-            const label = type === 'folder' ? `Remove folder "${name}" and its contents from this note?` : `Remove "${name}" from this note?`;
+            const label = curType === 'folder' ? `Remove folder "${curName}" and its contents from this note?` : `Remove "${curName}" from this note?`;
             if (!root.confirm(label)) return;
-            deleteTree(id).catch(() => {});
+            deleteTree(curId).catch(() => {});
             node.remove();
-            if (typeof onDeleteFromNoteCb === 'function') onDeleteFromNoteCb(id);
+            if (typeof onDeleteFromNoteCb === 'function') onDeleteFromNoteCb(curId);
             return;
           }
+
+          const tile = ev.target.closest('.ks-fg-tile[data-file-id]');
+          if (tile) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            const fid = tile.getAttribute('data-file-id');
+            const imgRec = fid ? itemsById.get(fid) : null;
+            if (imgRec) openFileViewer(imgRec);
+            return;
+          }
+
+          const secHead = ev.target.closest('.ks-fg-sec-head[data-folder-id]');
+          if (secHead) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            const subId = secHead.getAttribute('data-folder-id') || curId;
+            const latest = itemsById.get(curId);
+            openFolderBrowser(subId, noteId || (latest && latest.noteId) || null);
+            return;
+          }
+
           ev.preventDefault();
           ev.stopPropagation();
-          const latest = itemsById.get(id);
-          if (type === 'folder') {
-            openFolderBrowser(id, noteId || (latest && latest.noteId) || null);
+          const latest = itemsById.get(curId);
+          if (curType === 'folder') {
+            openFolderBrowser(curId, noteId || (latest && latest.noteId) || null);
           } else if (latest) {
             openFileViewer(latest);
           } else {
             say('Fetching file info…');
             syncMetaFromB2().then(() => {
-              const found = itemsById.get(id);
+              const found = itemsById.get(curId);
               if (found) openFileViewer(found);
               else say('File not found on Backblaze B2.');
             });
@@ -1175,6 +1611,22 @@
     const fbGrid = el('folder-browser-grid');
     if (fbGrid) {
       fbGrid.addEventListener('click', async (ev) => {
+        const tile = ev.target.closest('.ks-fg-tile[data-file-id]');
+        if (tile) {
+          const fid = tile.getAttribute('data-file-id');
+          const imgRec = fid ? itemsById.get(fid) : null;
+          if (imgRec) openFileViewer(imgRec);
+          return;
+        }
+        const secHead = ev.target.closest('.ks-fg-sec-head[data-folder-id]');
+        if (secHead) {
+          const subId = secHead.getAttribute('data-folder-id');
+          if (subId && subId !== browserCurrentFolderId) {
+            browserCurrentFolderId = subId;
+            renderFolderBrowser();
+          }
+          return;
+        }
         const item = ev.target.closest('.files-item');
         if (!item) return;
         const id = item.getAttribute('data-id');
@@ -1310,6 +1762,10 @@
         uploadFilesForNote(list, true, null, nid).finally(() => { pickFolder.value = ''; });
       });
     }
+    const fbCancel = el('files-folder-upload-cancel');
+    if (fbCancel) fbCancel.addEventListener('click', () => cancelUpload());
+    const actCancel = el('editor-activity-cancel');
+    if (actCancel) actCancel.addEventListener('click', () => cancelUpload());
   }
 
   function init(opts) {
@@ -1334,6 +1790,8 @@
     closeViewer,
     syncMetaFromB2,
     uploadFilesForNote,
+    cancelUpload,
+    isUploading: () => busyUpload,
     deleteTree,
     deleteForNote: async (noteId) => {
       if (!noteId) return;

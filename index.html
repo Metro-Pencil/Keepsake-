@@ -9,7 +9,7 @@
 <link rel="manifest" href="manifest.json">
 <link rel="icon" href="icon-192.png">
 <link rel="apple-touch-icon" href="icon-192.png">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net https://esm.sh; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self' http://127.0.0.1:* http://localhost:* https://*.backblazeb2.com https://cdn.jsdelivr.net https://esm.sh; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self';">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net https://esm.sh; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self' http://127.0.0.1:* http://localhost:* https://*.backblazeb2.com https://api.github.com https://cdn.jsdelivr.net https://esm.sh; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self';">
 <style>
   @font-face {
     font-family: 'Inter';
@@ -1592,6 +1592,24 @@
   .audio-more { --icon: var(--i-more); }
   .audio-time { padding: 0 2px; }
   .audio-chip.is-missing { padding: 0 16px; color: var(--brick); }
+  .audio-chip.is-loading { opacity: 0.85; border-style: dashed; }
+  .audio-chip.is-loading .audio-play::before {
+    width: 16px; height: 16px;
+    background: none;
+    -webkit-mask: none; mask: none;
+    border-radius: 50%;
+    border: 2px solid var(--line-strong);
+    border-top-color: var(--pine);
+    animation: ks-spin 0.8s linear infinite;
+  }
+  .audio-chip.is-loading.is-prioritized {
+    opacity: 1;
+    border-style: solid;
+    border-color: var(--pine);
+    background: rgba(33, 66, 58, 0.08);
+  }
+  .audio-chip.is-error { border-color: var(--brick); color: var(--brick); }
+  .audio-chip.is-error button { color: var(--brick); }
 
   /* ---------- Add-audio dialog ---------- */
   .rec-panel { display: flex; flex-direction: column; gap: 12px; }
@@ -3011,7 +3029,7 @@
     .btn.is-busy::before, .icon-btn.is-busy::after, .card.is-opening::after,
     .photo-tile.is-loading::after, .lightbox-spin, .editor-activity-spin,
     #dupes-prog:not([hidden]) #dupes-prog-label::before, .ks-inline-spin,
-    .ks-up-spin, .fv-spin {
+    .ks-up-spin, .fv-spin, .audio-chip.is-loading .audio-play::before {
       animation-duration: 2.2s !important;
       animation-iteration-count: infinite !important;
     }
@@ -3075,6 +3093,102 @@ ks-file.ks-file-card.is-folder {
 }
 ks-file.ks-file-card.is-folder:hover {
   background: rgba(230, 184, 92, 0.22);
+}
+ks-file.ks-file-card.has-gallery {
+  display: block;
+  padding: 0;
+  background: transparent;
+  border: none;
+  cursor: default;
+  margin: 12px 0 18px;
+  clear: both;
+}
+ks-file.ks-file-card.has-gallery:hover {
+  background: transparent;
+  border-color: transparent;
+}
+.ks-fg-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: rgba(230, 184, 92, 0.14);
+  border: 1px solid rgba(155, 110, 22, 0.28);
+  cursor: pointer;
+  margin-bottom: 12px;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.ks-fg-head:hover {
+  background: rgba(230, 184, 92, 0.22);
+}
+.ks-fg-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.ks-fg-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ks-fg-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 2px 6px;
+  border-bottom: 1px solid var(--line);
+  cursor: pointer;
+  user-select: none;
+}
+.ks-fg-sec-head:hover .ks-fg-sec-title {
+  color: var(--pine);
+}
+.ks-fg-sec-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--ink);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ks-fg-sec-title svg {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  color: var(--pine);
+}
+.ks-fg-sec-count {
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--ink-soft);
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+.ks-fg-grid {
+  display: grid;
+  grid-template-columns: repeat(var(--photo-cols, 3), minmax(0, 1fr));
+  gap: var(--photo-gap, 8px);
+}
+@media (max-width: 359px) { .ks-fg-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (min-width: 600px) { .ks-fg-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+@media (min-width: 860px) { .ks-fg-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; } }
+@media (min-width: 1120px) { .ks-fg-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; } }
+@media (min-width: 1380px) { .ks-fg-grid { grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 12px; } }
+#folder-browser-grid.has-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.fb-sub-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 10px;
 }
 .ks-fc-icon {
   width: 40px;
@@ -3312,6 +3426,41 @@ ks-upload-ph.is-error .ks-up-status { color: #b53624; }
   flex-shrink: 0;
 }
 .ks-up-dismiss:hover { background: rgba(194,65,45,0.14); color: #b53624; }
+.ks-up-cancel {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 1px solid rgba(194,65,45,0.28);
+  background: rgba(194,65,45,0.08);
+  color: var(--brick);
+  font-size: 18px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.ks-up-cancel:hover { background: rgba(194,65,45,0.18); }
+.ks-up-cancel:disabled { opacity: 0.45; cursor: default; }
+.ks-bar-cancel {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 1px solid rgba(194,65,45,0.3);
+  background: rgba(194,65,45,0.1);
+  color: var(--brick);
+  font-size: 16px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.ks-bar-cancel:hover { background: rgba(194,65,45,0.2); }
+.ks-bar-cancel[hidden] { display: none; }
+.files-upload-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 
 /* Inline photo upload placeholder tile */
 ks-upload-ph.ks-up-photo {
@@ -3422,7 +3571,7 @@ ks-upload-ph.ks-up-photo .ks-up-status {
   <div class="top-inner">
     <div class="brand">
       <h1 class="brand-mark">Keepsake</h1>
-      <span class="version-badge" id="version-badge">v1.19.3</span>
+      <span class="version-badge" id="version-badge">v1.19.8</span>
       <span class="sync-status hidden" id="sync-status" role="status" aria-live="polite"></span>
       <button class="storage-pill" id="storage-pill" type="button" data-zone="heavy" hidden>
         <span class="storage-pill-icon" id="storage-pill-icon" aria-hidden="true"></span>
@@ -3511,6 +3660,7 @@ ks-upload-ph.ks-up-photo .ks-up-status {
         <span class="editor-activity-spin" aria-hidden="true"></span>
         <span class="editor-activity-label" id="editor-activity-label">Working…</span>
         <div class="editor-activity-track" id="editor-activity-track"><div class="editor-activity-fill" id="editor-activity-fill"></div></div>
+        <button type="button" class="ks-bar-cancel" id="editor-activity-cancel" title="Cancel upload" aria-label="Cancel upload" hidden>×</button>
       </div>
     </div>
   </div>
@@ -4184,7 +4334,10 @@ ks-upload-ph.ks-up-photo .ks-up-status {
       <input type="file" id="input-fb-folder" webkitdirectory directory multiple hidden>
     </div>
     <div class="files-upload-bar hidden" id="files-folder-upload-bar" role="status" aria-live="polite">
-      <div class="files-upload-label" id="files-folder-upload-label"></div>
+      <div class="files-upload-row">
+        <div class="files-upload-label" id="files-folder-upload-label"></div>
+        <button type="button" class="ks-bar-cancel" id="files-folder-upload-cancel" title="Cancel upload" aria-label="Cancel upload">×</button>
+      </div>
       <div class="files-upload-track"><div class="files-upload-fill" id="files-folder-upload-fill"></div></div>
     </div>
     <nav class="files-breadcrumbs" id="folder-browser-breadcrumbs" aria-label="Folder path"></nav>
@@ -4222,7 +4375,7 @@ ks-upload-ph.ks-up-photo .ks-up-status {
 <script src="amr.js"></script>
 <script src="files.js"></script>
 <script src="app.js"></script>
-<script defer src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
 <script defer src="deploy.js"></script>
 </body>
 </html>
