@@ -604,11 +604,9 @@
       let cachedBytes = null;
       let fromCache = !!blob;
       if (blob) {
+        // Cached chunks were already SHA-256 verified on download/ingest (and AES-GCM verifies encrypted chunks),
+        // so skip re-reading and re-hashing every 4 MB part on playback for instant starts.
         let bad = blob.size !== p.n;
-        if (!bad && p.h) {
-          cachedBytes = new Uint8Array(await st.blobBytes(blob));
-          if ((await st.sha256Hex(cachedBytes)) !== p.h) bad = true;
-        }
         if (bad) {
           const info = await st.infoGet(noteId, name).catch(() => null);
           if (info && info.pending) throw userError('Part ' + (i + 1) + ' of this video waiting to upload is damaged on this device.');
@@ -621,7 +619,7 @@
       const fetchPart = async () => {
         if (isAborted()) throw cancelErr();
         let bytes;
-        try { bytes = await st.downloadBytes(noteId, name, signal ? { signal } : undefined); }
+        try { bytes = await st.downloadBytes(noteId, name, signal ? { signal, timeoutMs: 120000 } : { timeoutMs: 120000 }); }
         catch (e) {
           if ((e && e.name === 'AbortError') || isAborted()) throw cancelErr();
           if (e.isNetworkError) throw userError('This video isn\u2019t on this device yet, and there\u2019s no connection to fetch it.');
@@ -675,9 +673,21 @@
         tmpName = 'ks-vid-' + v.base + '-' + Date.now() + '.tmp';
         const fh = await opfsDir.getFileHandle(tmpName, { create: true });
         writable = await fh.createWritable();
+        const LOOKAHEAD = 3;
+        const pending = new Map();
+        const startFetch = (idx) => {
+          if (idx < total && !pending.has(idx)) {
+            const pr = loadPart(idx);
+            pr.catch(() => {});
+            pending.set(idx, pr);
+          }
+        };
+        for (let k = 0; k < Math.min(LOOKAHEAD, total); k++) startFetch(k);
         for (let i = 0; i < total; i++) {
           if (isAborted()) throw cancelErr();
-          const partBlob = await loadPart(i);
+          startFetch(i + LOOKAHEAD);
+          const partBlob = await pending.get(i);
+          pending.delete(i);
           await writable.write(partBlob);
           done++; bytesDone += v.parts[i].n;
           if (o.onProgress) o.onProgress(done, total, bytesDone, totalBytes);
@@ -704,8 +714,9 @@
         if (o.signal && o.signal.removeEventListener) o.signal.removeEventListener('abort', abortNow);
       }
     }
+    const workerCount = Math.max(1, Math.min(5, total));
     try {
-      await Promise.all([worker(), worker(), worker()]);
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
     } finally {
       if (cancelPoll) clearInterval(cancelPoll);
       if (o.signal && o.signal.removeEventListener) o.signal.removeEventListener('abort', abortNow);

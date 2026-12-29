@@ -392,7 +392,7 @@
 
   /* ------------------------------------------------------------ signed requests */
 
-  const DEFAULT_FETCH_TIMEOUT_MS = 30000;
+  const DEFAULT_FETCH_TIMEOUT_MS = 45000;
 
   function resolveCreds(creds) {
     if (creds) {
@@ -409,7 +409,8 @@
   }
 
   const RETRY_STATUS = new Set([408, 429, 500, 502, 503, 504]);
-  const RETRY_DELAYS_MS = [800, 2400];
+  const RETRY_DELAYS_MS = [600, 1800, 4000];
+  const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'PUT', 'DELETE']);
   function sleep(ms, signal) {
     if (!signal) return new Promise((r) => root.setTimeout(r, ms));
     if (signal.aborted) return Promise.resolve();
@@ -552,13 +553,16 @@
         }
       } catch (e) {
         if (callerSignal && callerSignal.aborted) throw abortError();
-        throw networkError();
+        const online = !root.navigator || root.navigator.onLine !== false;
+        const canRetryNet = online && IDEMPOTENT_METHODS.has(method) && attempt < maxAttempts - 1;
+        if (!canRetryNet) throw networkError();
       } finally {
         cleanup();
       }
 
       if (callerSignal && callerSignal.aborted) throw abortError();
-      await sleep(RETRY_DELAYS_MS[attempt], callerSignal);
+      const jitter = Math.floor(Math.random() * 250);
+      await sleep(RETRY_DELAYS_MS[attempt] + jitter, callerSignal);
       if (callerSignal && callerSignal.aborted) throw abortError();
       attempt++;
     }
@@ -596,10 +600,10 @@
           continue;
         }
         const online = !root.navigator || root.navigator.onLine !== false;
-        const transient = (e.status && RETRY_STATUS.has(e.status)) || (e.isNetworkError && online && attempt === 0);
+        const transient = (e.status && RETRY_STATUS.has(e.status)) || (e.isNetworkError && online);
         if (!transient || attempt === RETRY_DELAYS_MS.length) throw e;
         if (onProgress) onProgress(0, bytes.length); // the file starts over: so does its progress
-        await sleep(RETRY_DELAYS_MS[attempt], signal);
+        await sleep(RETRY_DELAYS_MS[attempt] + Math.floor(Math.random() * 250), signal);
       }
     }
     throw lastErr;
