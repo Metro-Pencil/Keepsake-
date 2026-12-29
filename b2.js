@@ -73,13 +73,112 @@
       lsSet(LS.bucket, String(bucket || '').trim());
       lsSet(LS.keyId, String(keyId || '').trim());
       lsSet(LS.appKey, String(appKey || '').trim());
+      bucketKeyCache.sig = '';
+      bucketKeyCache.promise = null;
     },
     configured() { return !!(this.endpoint() && this.bucket() && this.keyId() && this.appKey()); },
     region() {
       const m = /^s3\.([a-z0-9-]+)\.backblazeb2\.com$/i.exec(this.endpoint());
       return m ? m[1].toLowerCase() : 'us-west-004';
     },
-    clear() { Object.values(LS).forEach(lsDel); lsDel(META_CACHE_KEY); },
+    clear() {
+      Object.values(LS).forEach(lsDel);
+      lsDel(META_CACHE_KEY);
+      bucketKeyCache.sig = '';
+      bucketKeyCache.promise = null;
+    },
+  };
+
+  /* -------------------------------------------- client-side E2EE (AES-256-GCM) */
+  // Derives a 256-bit AES-GCM key locally from the user's B2 application key + bucket name.
+  // Because AWS SigV4 only transmits HMAC signatures and never the raw appKey, Backblaze B2
+  // only ever stores opaque ciphertext while every authorized device derives the exact same key.
+  const bucketKeyCache = { sig: '', promise: null };
+
+  function b64FromBytes(bytes) {
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return root.btoa(bin);
+  }
+
+  function bytesFromB64(b64) {
+    const bin = root.atob(String(b64 || ''));
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  async function getBucketKey() {
+    const secret = config.appKey();
+    const bucket = config.bucket();
+    if (!secret || !bucket) throw new Error('Backblaze B2 credentials are not configured.');
+    const sig = bucket + '|' + secret;
+    if (bucketKeyCache.sig === sig && bucketKeyCache.promise) return bucketKeyCache.promise;
+    bucketKeyCache.sig = sig;
+    bucketKeyCache.promise = (async () => {
+      const base = await root.crypto.subtle.importKey('raw', enc.encode(secret), 'PBKDF2', false, ['deriveKey']);
+      return root.crypto.subtle.deriveKey(
+        { name: 'PBKDF2', salt: enc.encode('keepsake-e2ee-v1:' + bucket), iterations: 100000, hash: 'SHA-256' },
+        base,
+        { name: 'AES-GCM', length: 256 },
+        false,
+        ['encrypt', 'decrypt']
+      );
+    })().catch((err) => {
+      if (bucketKeyCache.sig === sig) { bucketKeyCache.sig = ''; bucketKeyCache.promise = null; }
+      throw err;
+    });
+    return bucketKeyCache.promise;
+  }
+
+  const e2ee = {
+    b64FromBytes,
+    bytesFromB64,
+    async importRawKeyB64(b64) {
+      return root.crypto.subtle.importKey('raw', bytesFromB64(b64), { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+    },
+    async encryptBytes(bytes, customKey) {
+      const key = customKey || await getBucketKey();
+      const iv = root.crypto.getRandomValues(new Uint8Array(12));
+      const ct = await root.crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, bytes);
+      return { iv: b64FromBytes(iv), bytes: new Uint8Array(ct) };
+    },
+    async decryptBytes(ivB64, bytes, customKey) {
+      const key = customKey || await getBucketKey();
+      const pt = await root.crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytesFromB64(ivB64) }, key, bytes);
+      return new Uint8Array(pt);
+    },
+    async encryptJson(obj, customKey) {
+      const plain = enc.encode(JSON.stringify(obj));
+      const res = await this.encryptBytes(plain, customKey);
+      return { _ksEnc: 1, iv: res.iv, ct: b64FromBytes(res.bytes) };
+    },
+    async decryptJson(obj, customKey) {
+      if (obj && typeof obj === 'object' && obj._ksEnc === 1 && typeof obj.iv === 'string' && typeof obj.ct === 'string') {
+        const plain = await this.decryptBytes(obj.iv, bytesFromB64(obj.ct), customKey);
+        return JSON.parse(dec.decode(plain));
+      }
+      return obj;
+    },
+    async encryptText(str, customKey) {
+      return JSON.stringify(await this.encryptJson(String(str), customKey));
+    },
+    async decryptText(str, customKey) {
+      const s = String(str || '');
+      if (s.startsWith('{') && s.includes('"_ksEnc"')) {
+        try {
+          const parsed = JSON.parse(s);
+          if (parsed && parsed._ksEnc === 1 && parsed.iv && parsed.ct) {
+            const out = await this.decryptJson(parsed, customKey);
+            return typeof out === 'string' ? out : JSON.stringify(out);
+          }
+        } catch (e) {}
+      }
+      return s;
+    },
   };
 
   /* ------------------------------------------------------------------- helpers */
@@ -761,7 +860,11 @@
     if (res.status === 404) return { meta: null, etag: null };
     if (!res.ok) throw await errorFromResponse(res);
     const etag = res.headers.get('etag') || null;
-    try { return { meta: JSON.parse(dec.decode(res._data)), etag }; }
+    try {
+      const raw = JSON.parse(dec.decode(res._data));
+      const meta = await e2ee.decryptJson(raw);
+      return { meta, etag };
+    }
     catch (e) {
       return {
         meta: { id, createdAt: 0, updatedAt: 0, lockType: 'none', unlockAt: null, title: 'Damaged note (unreadable metadata)', preview: 'Metadata JSON in Backblaze could not be parsed.', corrupted: true },
@@ -779,7 +882,8 @@
     const bytes = await getBytesOrNull(key);
     if (!bytes) throw notFound('Note content missing');
     try {
-      return JSON.parse(dec.decode(bytes));
+      const raw = JSON.parse(dec.decode(bytes));
+      return await e2ee.decryptJson(raw);
     } catch (e) {
       const err = new Error('Corrupted note content JSON');
       err.corrupted = true;
@@ -791,7 +895,7 @@
   async function readVault(id, meta) {
     const key = (meta && meta.vaultKey) || vaultKey(id);
     const bytes = await getBytesOrNull(key);
-    return bytes ? dec.decode(bytes) : null;
+    return bytes ? await e2ee.decryptText(dec.decode(bytes)) : null;
   }
 
   function loadMetaCache() {
@@ -845,7 +949,7 @@
     if (!metaBytes) throw notFound('Not found');
     let meta;
     try {
-      meta = JSON.parse(dec.decode(metaBytes));
+      meta = await e2ee.decryptJson(JSON.parse(dec.decode(metaBytes)));
     } catch (e) {
       const err = new Error('Corrupted note metadata JSON');
       err.corrupted = true;
@@ -887,9 +991,10 @@
       }
     }
     const now = body.lockType === 'time' ? clock.now() : Date.now();
-    const contentJSON = JSON.stringify(body.content);
-    const contentBytes = enc.encode(contentJSON);
-    const meta = metaFromBody(existing && !existing.corrupted ? existing : null, { ...body, id, deviceId: clientId }, now, contentBytes.length);
+    const plainContentBytes = enc.encode(JSON.stringify(body.content));
+    const encContentObj = await e2ee.encryptJson(body.content);
+    const contentBytes = enc.encode(JSON.stringify(encContentObj));
+    const meta = metaFromBody(existing && !existing.corrupted ? existing : null, { ...body, id, deviceId: clientId }, now, plainContentBytes.length);
 
     // Write immutable revisioned content/vault objects before atomically flipping meta/{id}.json,
     // so an interrupted save or concurrent reader never sees half-updated content paired with old meta.
@@ -904,13 +1009,12 @@
     }
 
     // Order: content -> vault (for time-locked notes) -> meta.
-    // Meta goes last and every file is verified before proceeding, so a dropped connection
-    // never leaves a listed note missing its content or its time-lock vault password.
+    // Every payload is AES-256-GCM encrypted client-side before leaving the device.
     await putBytes(newContentKey, contentBytes, await sha256Hex(contentBytes), onProgress ? (loaded, total) => onProgress(total ? loaded / total : 1) : null);
     await verifyStored(newContentKey, contentBytes.length);
 
     if (newVaultKey) {
-      const vaultBytes = enc.encode(String(body.password2));
+      const vaultBytes = enc.encode(await e2ee.encryptText(String(body.password2)));
       await putBytes(newVaultKey, vaultBytes, await sha256Hex(vaultBytes), null);
       await verifyStored(newVaultKey, vaultBytes.length);
     }
@@ -931,7 +1035,7 @@
       }
     }
 
-    const metaBytes = enc.encode(JSON.stringify(meta));
+    const metaBytes = enc.encode(JSON.stringify(await e2ee.encryptJson(meta)));
     await putBytes(metaKey(id), metaBytes, await sha256Hex(metaBytes), null);
     await verifyStored(metaKey(id), metaBytes.length);
 
@@ -1042,6 +1146,7 @@
   root.KSB2 = {
     config,
     clock,
+    crypto: e2ee,
     testConnection,
     // storage primitives (also used by media.js)
     getBytes, getBytesOrNull, getRange, getText, putBytes, putText, deleteObject, listAll, sha256Hex, objectSize, verifyStored,

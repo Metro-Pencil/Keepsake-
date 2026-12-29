@@ -292,15 +292,24 @@
   async function readJson(key) {
     const bytes = await bucket().getBytesOrNull(key);
     if (!bytes) return null;
-    try { return JSON.parse(dec.decode(bytes)); } catch (e) { return null; }
+    try {
+      const raw = JSON.parse(dec.decode(bytes));
+      return bucket().crypto ? await bucket().crypto.decryptJson(raw) : raw;
+    } catch (e) { return null; }
   }
   async function readJsonStrict(key) {
     const bytes = await bucket().getBytesOrNull(key);
     if (!bytes) return null;
-    try { return JSON.parse(dec.decode(bytes)); }
+    try {
+      const raw = JSON.parse(dec.decode(bytes));
+      return bucket().crypto ? await bucket().crypto.decryptJson(raw) : raw;
+    }
     catch (e) { throw new Error('Bucket record ' + key + ' is corrupted; refusing to overwrite it.'); }
   }
-  const writeJson = (key, obj) => bucket().putText(key, JSON.stringify(obj));
+  async function writeJson(key, obj) {
+    const payload = bucket().crypto ? await bucket().crypto.encryptJson(obj) : obj;
+    return bucket().putText(key, JSON.stringify(payload));
+  }
 
   async function readMaster() { const m = await readJson(K.master); return m && m.pub && m.pub.kty ? m : null; }
   const masterExists = async () => !!(await bucket().getBytesOrNull(K.master));
@@ -332,7 +341,10 @@
       let old = [];
       if (bytes) {
         let parsed;
-        try { parsed = JSON.parse(dec.decode(bytes)); }
+        try {
+          const raw = JSON.parse(dec.decode(bytes));
+          parsed = bucket().crypto ? await bucket().crypto.decryptJson(raw) : raw;
+        }
         catch (e) { throw new Error('Device activity log is corrupted; refusing to overwrite it.'); }
         if (!Array.isArray(parsed)) throw new Error('Device activity log has an unexpected format; refusing to overwrite it.');
         old = parsed;

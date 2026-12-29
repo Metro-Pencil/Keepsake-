@@ -1,3 +1,7 @@
+## v1.20.0 — Full Client-Side AES-256-GCM Encryption Everywhere & Files Inside Locked Notes
+- **Zero plaintext leaves the device**: Added a client-side AES-256-GCM encryption layer (`KSB2.crypto`, derived locally via PBKDF2-SHA-256 from your B2 app key + bucket — never transmitted over the wire) that encrypts **every** unlocked note body, note metadata (titles & previews), time-lock vault record, device registry/activity log, file chunk, file thumbnail, and file/folder metadata before upload to Backblaze B2, while remaining 100% backwards-compatible with existing files and notes.
+- **Files & folders enabled inside locked notes**: Removed the lock restriction on file/folder attachments. Files, folders, thumbnails, and metadata attached inside a locked note are encrypted with that locked note's secret per-note AES-256-GCM key (`mediaKey`, stored only inside the password-encrypted note payload) and never cached as plaintext on disk.
+
 ## v1.19.10 — Fix Deployer CSP Eval Check
 - **Fixed One-Click Repo Deployer false JS syntax error**: `deploy.js` now detects when the strict Content-Security-Policy blocks `new Function()` string evaluation and skips the in-browser eval check cleanly instead of aborting the deploy.
 

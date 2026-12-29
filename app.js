@@ -4390,6 +4390,11 @@ function setEditorContent(content) {
   hydratePhotos(bodyEl);
   ksHydrateDateHeaders(bodyEl);
   if (window.KSFiles && typeof KSFiles.hydrateInNote === 'function') {
+    if (typeof KSFiles.unlockNoteFiles === 'function' && editingNoteId) {
+      KSFiles.unlockNoteFiles(editingNoteId).then(() => {
+        if (bodyEl.isConnected) KSFiles.hydrateInNote(bodyEl, editingNoteId);
+      }).catch(() => {});
+    }
     KSFiles.hydrateInNote(bodyEl, editingNoteId);
   }
   ensureTrailingEditableLine(bodyEl);

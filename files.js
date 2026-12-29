@@ -52,6 +52,7 @@
     }
     return false;
   }
+  let lockedEnvelopes = new Map(); // id -> { id, v: 2, enc: 'note', noteId, iv, ct, _syncStamp }
   let viewerBlobUrl = null;
   let viewerCurrentFile = null;
   let browserRootFolderId = null;
@@ -334,11 +335,113 @@
   const partKey = (id, idx) => DATA_PREFIX + id + '.' + String(idx).padStart(5, '0');
   const thumbKeyFor = (id) => THUMB_PREFIX + id + '.jpg';
 
+  function isNoteLockedNow() {
+    return typeof root.isCurrentNoteLocked === 'function' && !!root.isCurrentNoteLocked();
+  }
+
+  async function getCryptoContext(noteId, wantNoteKey) {
+    const B = root.KSB2;
+    if (!B || !B.crypto) throw new Error('Encryption engine unavailable.');
+    if (wantNoteKey && noteId && root.KSMedia && typeof root.KSMedia.noteKey === 'function') {
+      const keyB64 = await root.KSMedia.noteKey(noteId, true);
+      const key = await B.crypto.importRawKeyB64(keyB64);
+      return { mode: 'note', key, noteId };
+    }
+    return { mode: 'bucket', key: null, noteId: noteId || null };
+  }
+
+  async function getDecryptKeyForRec(rec) {
+    const B = root.KSB2;
+    if (!B || !B.crypto) return null;
+    if (rec && rec._encMode === 'note') {
+      if (!rec.noteId || !root.KSMedia || typeof root.KSMedia.noteKey !== 'function') {
+        throw new Error('Unlock this note first to decrypt its files.');
+      }
+      const keyB64 = await root.KSMedia.noteKey(rec.noteId, false);
+      if (!keyB64) throw new Error('Unlock this note first to decrypt its files.');
+      return B.crypto.importRawKeyB64(keyB64);
+    }
+    return null; // bucket key
+  }
+
+  async function decodeMetaRecord(raw, idHint) {
+    if (!raw || typeof raw !== 'object') return null;
+    const B = root.KSB2;
+    const rid = raw.id || idHint || '';
+    if (raw.v === 2 && raw.enc === 'note' && raw.iv && raw.ct) {
+      const env = { id: rid, v: 2, enc: 'note', noteId: raw.noteId || '', iv: raw.iv, ct: raw.ct, _syncStamp: raw._syncStamp || '' };
+      if (rid) lockedEnvelopes.set(rid, env);
+      if (env.noteId && B && B.crypto && root.KSMedia && typeof root.KSMedia.noteKey === 'function') {
+        const keyB64 = await root.KSMedia.noteKey(env.noteId, false).catch(() => null);
+        if (keyB64) {
+          try {
+            const key = await B.crypto.importRawKeyB64(keyB64);
+            const decRec = await B.crypto.decryptJson({ _ksEnc: 1, iv: env.iv, ct: env.ct }, key);
+            if (decRec && decRec.id) {
+              decRec._encMode = 'note';
+              decRec._syncStamp = env._syncStamp;
+              return { rec: decRec, storeObj: env };
+            }
+          } catch (e) {}
+        }
+      }
+      return { rec: null, storeObj: env };
+    }
+    if (raw.v === 2 && raw.enc === 'bucket' && raw.iv && raw.ct) {
+      if (!B || !B.crypto) return null;
+      try {
+        const decRec = await B.crypto.decryptJson({ _ksEnc: 1, iv: raw.iv, ct: raw.ct }, null);
+        if (decRec && decRec.id) {
+          decRec._encMode = 'bucket';
+          decRec._syncStamp = raw._syncStamp || '';
+          return { rec: decRec, storeObj: { id: decRec.id, v: 2, enc: 'bucket', iv: raw.iv, ct: raw.ct, _syncStamp: raw._syncStamp || '' } };
+        }
+      } catch (e) {}
+      return null;
+    }
+    // Legacy pre-v1.20.0 unencrypted record (100% backwards-compatible)
+    if (raw.id) return { rec: raw, storeObj: raw };
+    return null;
+  }
+
+  async function unlockNoteFiles(noteId) {
+    if (!noteId || !root.KSB2 || !root.KSB2.crypto || !root.KSMedia || typeof root.KSMedia.noteKey !== 'function') return 0;
+    const keyB64 = await root.KSMedia.noteKey(noteId, false).catch(() => null);
+    if (!keyB64) return 0;
+    const key = await root.KSB2.crypto.importRawKeyB64(keyB64);
+    let unlocked = 0;
+    for (const env of lockedEnvelopes.values()) {
+      if (!env || env.noteId !== noteId) continue;
+      if (itemsById.has(env.id)) continue;
+      try {
+        const decRec = await root.KSB2.crypto.decryptJson({ _ksEnc: 1, iv: env.iv, ct: env.ct }, key);
+        if (decRec && decRec.id) {
+          decRec._encMode = 'note';
+          decRec._syncStamp = env._syncStamp || '';
+          itemsById.set(decRec.id, decRec);
+          unlocked++;
+        }
+      } catch (e) {}
+    }
+    if (unlocked > 0) {
+      const body = el('editor-body');
+      if (body && body.querySelector('ks-file')) {
+        hydrateInNote(body, noteId);
+        if (typeof root.updateSizeMeter === 'function') root.updateSizeMeter();
+      }
+    }
+    return unlocked;
+  }
+
   async function loadLocalMeta() {
     const list = await metaGetAll();
     itemsById = new Map();
-    for (const r of list) {
-      if (r && r.id) itemsById.set(r.id, r);
+    lockedEnvelopes = new Map();
+    for (const raw of list) {
+      const decoded = await decodeMetaRecord(raw, raw && raw.id);
+      if (decoded && decoded.rec && decoded.rec.id) {
+        itemsById.set(decoded.rec.id, decoded.rec);
+      }
     }
     return list;
   }
@@ -354,13 +457,14 @@
         const m = /^files\/meta\/([a-f0-9]+)\.json$/.exec(obj.key || '');
         if (!m) continue;
         remoteIds.add(m[1]);
-        const existing = itemsById.get(m[1]);
+        const existing = itemsById.get(m[1]) || lockedEnvelopes.get(m[1]);
         const stamp = (obj.etag || '') + '|' + (obj.size || 0) + '|' + (obj.modified || 0);
         if (!existing || existing._syncStamp !== stamp) {
-          toFetch.push({ key: obj.key, stamp });
+          toFetch.push({ id: m[1], key: obj.key, stamp });
         }
       }
-      const fetched = [];
+      const toStore = [];
+      let changed = false;
       const CONC = 6;
       let cursor = 0;
       await Promise.all(Array.from({ length: Math.min(CONC, toFetch.length) }, async () => {
@@ -369,27 +473,41 @@
           const gotText = await B.getText(job.key).catch(() => null);
           if (!gotText) continue;
           try {
-            const rec = JSON.parse(gotText);
-            if (rec && rec.id) {
-              rec._syncStamp = job.stamp;
-              fetched.push(rec);
+            const raw = JSON.parse(gotText);
+            if (raw && typeof raw === 'object') {
+              raw._syncStamp = job.stamp;
+              if (!raw.id) raw.id = job.id;
+              const decoded = await decodeMetaRecord(raw, job.id);
+              if (decoded) {
+                if (decoded.storeObj) toStore.push(decoded.storeObj);
+                if (decoded.rec && decoded.rec.id) {
+                  itemsById.set(decoded.rec.id, decoded.rec);
+                  changed = true;
+                }
+              }
             }
           } catch (e) {}
         }
       }));
-      if (fetched.length) {
-        await metaPutMany(fetched);
-        for (const r of fetched) itemsById.set(r.id, r);
+      if (toStore.length) {
+        await metaPutMany(toStore);
       }
       const staleIds = [];
       for (const id of itemsById.keys()) {
         if (!remoteIds.has(id)) staleIds.push(id);
       }
-      if (staleIds.length) {
-        for (const id of staleIds) itemsById.delete(id);
-        await metaDeleteMany(staleIds).catch(() => {});
+      for (const id of lockedEnvelopes.keys()) {
+        if (!remoteIds.has(id) && !staleIds.includes(id)) staleIds.push(id);
       }
-      if (fetched.length || staleIds.length) {
+      if (staleIds.length) {
+        for (const id of staleIds) {
+          itemsById.delete(id);
+          lockedEnvelopes.delete(id);
+        }
+        await metaDeleteMany(staleIds).catch(() => {});
+        changed = true;
+      }
+      if (changed) {
         const body = el('editor-body');
         if (body && body.querySelector('ks-file')) {
           const nid = typeof getCurrentNoteIdCb === 'function' ? getCurrentNoteIdCb() : null;
@@ -407,10 +525,29 @@
   }
 
   async function saveMetaToB2(rec) {
+    const useNoteEnc = rec._encMode === 'note' || (!rec._encMode && isNoteLockedNow() && !!rec.noteId);
+    const ctx = await getCryptoContext(rec.noteId, useNoteEnc);
+    rec._encMode = ctx.mode;
     itemsById.set(rec.id, rec);
-    await metaPut(rec);
+
+    const cleanRec = { ...rec };
+    delete cleanRec._syncStamp;
+    delete cleanRec._encMode;
+
+    const encPayload = await root.KSB2.crypto.encryptJson(cleanRec, ctx.key);
+    const envelope = {
+      id: rec.id,
+      v: 2,
+      enc: ctx.mode,
+      ...(ctx.mode === 'note' ? { noteId: rec.noteId } : {}),
+      iv: encPayload.iv,
+      ct: encPayload.ct,
+    };
+    if (ctx.mode === 'note') lockedEnvelopes.set(rec.id, envelope);
+    await metaPut(envelope);
+
     if (b2Ready() && root.navigator.onLine) {
-      const bytes = new TextEncoder().encode(JSON.stringify(rec));
+      const bytes = new TextEncoder().encode(JSON.stringify(envelope));
       const sha = await root.KSB2.sha256Hex(bytes);
       await root.KSB2.putBytes(metaKey(rec.id), bytes, sha);
     }
@@ -427,6 +564,7 @@
       noteId: noteId || null,
       createdAt: now,
       updatedAt: now,
+      _encMode: (isNoteLockedNow() && noteId) ? 'note' : 'bucket',
     };
     await saveMetaToB2(rec);
     return rec;
@@ -589,6 +727,7 @@
       throw new Error(file.name + ' is larger than 2 GB.');
     }
     const B = root.KSB2;
+    const ctx = await getCryptoContext(noteId, isNoteLockedNow() && !!noteId);
     const id = newId();
     const mime = guessMime(file.name, file.type);
     const kind = kindOf(mime, file.name);
@@ -633,18 +772,19 @@
             firstErr = e;
             return;
           }
-          const bytes = new Uint8Array(buf);
+          const plainBytes = new Uint8Array(buf);
+          const encChunk = await B.crypto.encryptBytes(plainBytes, ctx.key);
+          const bytes = encChunk.bytes;
           const sha = await B.sha256Hex(bytes);
           const key = partKey(id, p);
-          // Backblaze B2 cryptographically verifies x-amz-content-sha256 on every PUT,
-          // so 6 concurrent PUTs saturate bandwidth without extra per-chunk HEAD stalls.
+          // Every chunk is AES-256-GCM encrypted client-side before leaving the device.
           await B.putBytes(key, bytes, sha, (loaded) => {
-            partLoaded[p] = loaded;
+            partLoaded[p] = Math.min(plainBytes.length, loaded);
             emitProgress(false);
           }, { signal });
-          partLoaded[p] = bytes.length;
+          partLoaded[p] = plainBytes.length;
           uploadedKeys.push(key);
-          parts[p] = { key, n: bytes.length, h: sha };
+          parts[p] = { key, n: bytes.length, plainN: plainBytes.length, h: sha, iv: encChunk.iv };
           emitProgress(true);
         }
       };
@@ -656,16 +796,19 @@
       if (signal && signal.aborted) { const e = new Error('Upload cancelled'); e.isAbort = true; e.name = 'AbortError'; throw e; }
 
       let thumbKey = null;
+      let thumbIv = null;
       if (kind === 'image' && !/\.svg$/i.test(file.name)) {
         const thSrc = file._isNativePicked ? await file.loadBlob() : file;
         const thBlob = await makeImageThumbBlob(thSrc);
         if (thBlob && thBlob.size > 0 && !(signal && signal.aborted)) {
-          const thBytes = new Uint8Array(await thBlob.arrayBuffer());
-          const thSha = await B.sha256Hex(thBytes);
+          const thPlain = new Uint8Array(await thBlob.arrayBuffer());
+          const encTh = await B.crypto.encryptBytes(thPlain, ctx.key);
+          const thSha = await B.sha256Hex(encTh.bytes);
           thumbKey = thumbKeyFor(id);
-          await B.putBytes(thumbKey, thBytes, thSha, null, { signal });
+          thumbIv = encTh.iv;
+          await B.putBytes(thumbKey, encTh.bytes, thSha, null, { signal });
           uploadedKeys.push(thumbKey);
-          await blobCachePut('thumb:' + id, thBlob, 'thumb');
+          if (ctx.mode !== 'note') await blobCachePut('thumb:' + id, thBlob, 'thumb');
         }
       }
       if (signal && signal.aborted) { const e = new Error('Upload cancelled'); e.isAbort = true; e.name = 'AbortError'; throw e; }
@@ -680,13 +823,14 @@
         mime,
         size: file.size,
         parts,
-        ...(thumbKey ? { thumbKey } : {}),
+        ...(thumbKey ? { thumbKey, thumbIv } : {}),
         createdAt: now,
         updatedAt: now,
+        _encMode: ctx.mode,
       };
       await saveMetaToB2(rec);
 
-      if (file.size <= 20 * 1024 * 1024) {
+      if (ctx.mode !== 'note' && file.size <= 20 * 1024 * 1024) {
         const cacheSrc = file._isNativePicked ? await file.loadBlob() : file;
         await blobCachePut('file:' + id, cacheSrc, 'file');
       }
@@ -979,14 +1123,21 @@
 
   async function downloadThumbBlob(rec) {
     if (!rec || !rec.thumbKey) return null;
-    const cached = await blobCacheGet('thumb:' + rec.id);
-    if (cached) return cached;
+    const isLockedRec = rec._encMode === 'note';
+    if (!isLockedRec) {
+      const cached = await blobCacheGet('thumb:' + rec.id);
+      if (cached) return cached;
+    }
     if (!b2Ready() || !root.navigator.onLine) return null;
     try {
-      const bytes = await root.KSB2.getBytes(rec.thumbKey);
+      let bytes = await root.KSB2.getBytes(rec.thumbKey);
       if (!bytes || !bytes.byteLength) return null;
+      if (rec.thumbIv && root.KSB2.crypto) {
+        const key = await getDecryptKeyForRec(rec);
+        bytes = await root.KSB2.crypto.decryptBytes(rec.thumbIv, bytes, key);
+      }
       const blob = new Blob([bytes], { type: 'image/jpeg' });
-      await blobCachePut('thumb:' + rec.id, blob, 'thumb');
+      if (!isLockedRec) await blobCachePut('thumb:' + rec.id, blob, 'thumb');
       return blob;
     } catch (e) {
       return null;
@@ -995,29 +1146,36 @@
 
   async function downloadFileBlob(rec, onProgress) {
     if (!rec || rec.type !== 'file') throw new Error('Not a file');
-    const cached = await blobCacheGet('file:' + rec.id);
-    if (cached) return cached;
+    const isLockedRec = rec._encMode === 'note';
+    if (!isLockedRec) {
+      const cached = await blobCacheGet('file:' + rec.id);
+      if (cached) return cached;
+    }
     if (!b2Ready() || !root.navigator.onLine) {
       throw new Error('Offline — this file is not cached on this device yet.');
     }
     const B = root.KSB2;
     const parts = Array.isArray(rec.parts) ? rec.parts : [];
+    const decKey = parts.some((p) => p && p.iv) ? await getDecryptKeyForRec(rec) : null;
     const blobs = [];
     let gotBytes = 0;
     const total = Math.max(1, rec.size || 1);
     for (const p of parts) {
-      const bytes = await B.getBytes(p.key);
+      let bytes = await B.getBytes(p.key);
       if (!bytes || (p.n > 0 && bytes.byteLength !== p.n)) throw new Error('Missing or truncated chunk for ' + rec.name);
       if (p.h && typeof B.sha256Hex === 'function') {
         const gotHash = await B.sha256Hex(bytes);
         if (gotHash !== p.h) throw new Error('Integrity check failed for ' + rec.name);
       }
+      if (p.iv && B.crypto) {
+        bytes = await B.crypto.decryptBytes(p.iv, bytes, decKey);
+      }
       blobs.push(new Blob([bytes]));
       gotBytes += bytes.byteLength;
-      if (onProgress) onProgress(gotBytes / total);
+      if (onProgress) onProgress(Math.min(1, gotBytes / total));
     }
     const full = new Blob(blobs, { type: guessMime(rec.name, rec.mime) });
-    if (full.size <= 120 * 1024 * 1024 || isNative()) {
+    if (!isLockedRec && (full.size <= 120 * 1024 * 1024 || isNative())) {
       await blobCachePut('file:' + rec.id, full, 'file');
     }
     return full;
@@ -1719,10 +1877,6 @@
     };
     if (btnEditorFiles && menu) {
       btnEditorFiles.addEventListener('click', () => {
-        if (typeof root.isCurrentNoteLocked === 'function' && root.isCurrentNoteLocked()) {
-          say('File attachments are stored unencrypted and are disabled inside locked notes.');
-          return;
-        }
         if (typeof root.show === 'function') root.show('attach-file-menu');
         else menu.classList.remove('hidden');
       });
@@ -1790,6 +1944,7 @@
     openFileViewer,
     closeViewer,
     syncMetaFromB2,
+    unlockNoteFiles,
     uploadFilesForNote,
     cancelUpload,
     isUploading: () => busyUpload,
