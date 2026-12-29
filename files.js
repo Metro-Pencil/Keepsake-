@@ -339,12 +339,22 @@
     return typeof root.isCurrentNoteLocked === 'function' && !!root.isCurrentNoteLocked();
   }
 
+  async function resolveNoteCryptoKey(noteId, create) {
+    if (!noteId || !root.KSMedia || typeof root.KSMedia.noteKey !== 'function') return null;
+    const nk = await root.KSMedia.noteKey(noteId, !!create);
+    if (!nk) return null;
+    if (typeof nk === 'object' && nk.key) return nk.key;
+    const b64 = (typeof nk === 'object' && typeof nk.keyB64 === 'string') ? nk.keyB64 : (typeof nk === 'string' ? nk : '');
+    if (!b64 || !root.KSB2 || !root.KSB2.crypto) return null;
+    return root.KSB2.crypto.importRawKeyB64(b64);
+  }
+
   async function getCryptoContext(noteId, wantNoteKey) {
     const B = root.KSB2;
     if (!B || !B.crypto) throw new Error('Encryption engine unavailable.');
     if (wantNoteKey && noteId && root.KSMedia && typeof root.KSMedia.noteKey === 'function') {
-      const keyB64 = await root.KSMedia.noteKey(noteId, true);
-      const key = await B.crypto.importRawKeyB64(keyB64);
+      const key = await resolveNoteCryptoKey(noteId, true);
+      if (!key) throw new Error('Could not initialize note encryption key.');
       return { mode: 'note', key, noteId };
     }
     return { mode: 'bucket', key: null, noteId: noteId || null };
@@ -357,9 +367,9 @@
       if (!rec.noteId || !root.KSMedia || typeof root.KSMedia.noteKey !== 'function') {
         throw new Error('Unlock this note first to decrypt its files.');
       }
-      const keyB64 = await root.KSMedia.noteKey(rec.noteId, false);
-      if (!keyB64) throw new Error('Unlock this note first to decrypt its files.');
-      return B.crypto.importRawKeyB64(keyB64);
+      const key = await resolveNoteCryptoKey(rec.noteId, false);
+      if (!key) throw new Error('Unlock this note first to decrypt its files.');
+      return key;
     }
     return null; // bucket key
   }
@@ -372,10 +382,9 @@
       const env = { id: rid, v: 2, enc: 'note', noteId: raw.noteId || '', iv: raw.iv, ct: raw.ct, _syncStamp: raw._syncStamp || '' };
       if (rid) lockedEnvelopes.set(rid, env);
       if (env.noteId && B && B.crypto && root.KSMedia && typeof root.KSMedia.noteKey === 'function') {
-        const keyB64 = await root.KSMedia.noteKey(env.noteId, false).catch(() => null);
-        if (keyB64) {
+        const key = await resolveNoteCryptoKey(env.noteId, false).catch(() => null);
+        if (key) {
           try {
-            const key = await B.crypto.importRawKeyB64(keyB64);
             const decRec = await B.crypto.decryptJson({ _ksEnc: 1, iv: env.iv, ct: env.ct }, key);
             if (decRec && decRec.id) {
               decRec._encMode = 'note';
@@ -406,9 +415,8 @@
 
   async function unlockNoteFiles(noteId) {
     if (!noteId || !root.KSB2 || !root.KSB2.crypto || !root.KSMedia || typeof root.KSMedia.noteKey !== 'function') return 0;
-    const keyB64 = await root.KSMedia.noteKey(noteId, false).catch(() => null);
-    if (!keyB64) return 0;
-    const key = await root.KSB2.crypto.importRawKeyB64(keyB64);
+    const key = await resolveNoteCryptoKey(noteId, false).catch(() => null);
+    if (!key) return 0;
     let unlocked = 0;
     for (const env of lockedEnvelopes.values()) {
       if (!env || env.noteId !== noteId) continue;

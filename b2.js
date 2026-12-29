@@ -105,7 +105,9 @@
   }
 
   function bytesFromB64(b64) {
-    const bin = root.atob(String(b64 || ''));
+    let s = String(b64 || '').trim().replace(/-/g, '+').replace(/_/g, '/');
+    while (s.length % 4) s += '=';
+    const bin = root.atob(s);
     const out = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
     return out;
@@ -138,6 +140,11 @@
     b64FromBytes,
     bytesFromB64,
     async importRawKeyB64(b64) {
+      if (b64 && typeof b64 === 'object') {
+        if (b64.key) return b64.key;
+        if (typeof b64.keyB64 === 'string') b64 = b64.keyB64;
+        else if (b64.type === 'secret') return b64;
+      }
       return root.crypto.subtle.importKey('raw', bytesFromB64(b64), { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
     },
     async encryptBytes(bytes, customKey) {

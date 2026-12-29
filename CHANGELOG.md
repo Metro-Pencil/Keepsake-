@@ -1,3 +1,7 @@
+## v1.20.1 — Fix Locked-Note Folder & File Upload (`atob` Error)
+- **Locked-note encryption key fix**: Fixed `files.js` passing the `{ keyB64, key }` object returned by `KSMedia.noteKey()` into `atob()` instead of using its `CryptoKey`, which threw `Failed to execute 'atob' on 'Window'` when uploading folders/files or unlocking encrypted file metadata inside locked notes.
+- **Base64 & key import hardening**: Hardened `b2.js` `bytesFromB64()` (base64url & padding normalization) and `importRawKeyB64()` (accepts `CryptoKey` or `{ key, keyB64 }` directly).
+
 ## v1.20.0 — Full Client-Side AES-256-GCM Encryption Everywhere & Files Inside Locked Notes
 - **Zero plaintext leaves the device**: Added a client-side AES-256-GCM encryption layer (`KSB2.crypto`, derived locally via PBKDF2-SHA-256 from your B2 app key + bucket — never transmitted over the wire) that encrypts **every** unlocked note body, note metadata (titles & previews), time-lock vault record, device registry/activity log, file chunk, file thumbnail, and file/folder metadata before upload to Backblaze B2, while remaining 100% backwards-compatible with existing files and notes.
 - **Files & folders enabled inside locked notes**: Removed the lock restriction on file/folder attachments. Files, folders, thumbnails, and metadata attached inside a locked note are encrypted with that locked note's secret per-note AES-256-GCM key (`mediaKey`, stored only inside the password-encrypted note payload) and never cached as plaintext on disk.
