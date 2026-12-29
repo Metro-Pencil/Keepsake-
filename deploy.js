@@ -44,20 +44,23 @@
 
   function readPat() {
     try {
-      const legacy = localStorage.getItem(LS_PAT);
-      if (legacy) {
-        sessionStorage.setItem(LS_PAT, legacy);
-        localStorage.removeItem(LS_PAT);
+      const saved = localStorage.getItem(LS_PAT);
+      if (saved) return saved;
+      const sess = sessionStorage.getItem(LS_PAT);
+      if (sess) {
+        localStorage.setItem(LS_PAT, sess);
+        sessionStorage.removeItem(LS_PAT);
+        return sess;
       }
-      return sessionStorage.getItem(LS_PAT) || '';
+      return '';
     } catch (e) { return ''; }
   }
 
   function writePat(pat) {
     try {
-      localStorage.removeItem(LS_PAT);
-      if (pat) sessionStorage.setItem(LS_PAT, pat);
-      else sessionStorage.removeItem(LS_PAT);
+      sessionStorage.removeItem(LS_PAT);
+      if (pat) localStorage.setItem(LS_PAT, pat);
+      else localStorage.removeItem(LS_PAT);
     } catch (e) {}
   }
 
