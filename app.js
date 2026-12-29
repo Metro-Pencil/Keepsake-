@@ -5583,7 +5583,7 @@ function openSettings() {
   document.getElementById('settings-b2-appkey').value = c.appKey();
   setB2Status('', '');
   fillClockLine();
-  document.getElementById('settings-version').textContent = window.KEEPSAKE_VERSION || '1.20.2';
+  document.getElementById('settings-version').textContent = (window.KEEPSAKE_VERSION || '1.20.3') + (window.KEEPSAKE_BUILD ? ' · ' + window.KEEPSAKE_BUILD : '');
   fillQualitySettings();
   show('overlay-settings');
   renderStorageSection();
@@ -9071,7 +9071,7 @@ function init() {
   setupRichText();
   setupMedia();
   setupInk();
-  document.getElementById('version-badge').textContent = 'v' + (window.KEEPSAKE_VERSION || '1.20.2');
+  document.getElementById('version-badge').textContent = 'v' + (window.KEEPSAKE_VERSION || '1.20.3');
 
   // Connectivity: react the moment the browser notices, and keep retrying
   // on a timer since navigator.onLine can't see a connection that's up but
@@ -9621,12 +9621,18 @@ async function checkForAppUpdate(force) {
     if (!m || !m[1]) return null;
     const remoteVer = m[1].trim();
     const localVer = String(window.KEEPSAKE_VERSION || '').trim();
-    if (localVer && compareSemver(remoteVer, localVer) > 0) {
+    const bm = /KEEPSAKE_BUILD\s*=\s*["']([^"']+)["']/.exec(text);
+    const remoteBuild = bm && bm[1] ? bm[1].trim() : '';
+    const localBuild = String(window.KEEPSAKE_BUILD || '').trim();
+    const newerSemver = localVer && compareSemver(remoteVer, localVer) > 0;
+    const newerBuild = !newerSemver && remoteBuild && localBuild && remoteBuild > localBuild;
+    if (newerSemver || newerBuild) {
       if ('serviceWorker' in navigator) {
         navigator.serviceWorker.getRegistration('./').then((r) => { if (r) r.update().catch(() => {}); }).catch(() => {});
       }
-      showUpdatePopup(remoteVer);
-      return remoteVer;
+      const label = newerSemver ? remoteVer : `${remoteVer} (${remoteBuild})`;
+      showUpdatePopup(label);
+      return label;
     }
   } catch (e) { /* offline or transient error — ignore quietly */ }
   return null;

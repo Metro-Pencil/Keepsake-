@@ -3,8 +3,10 @@
 // changed and re-fetches the shell — otherwise installed PWAs can get
 // stuck on an old cached version forever. See the "Force refresh" button
 // in Settings for a manual way out of that if a deploy forgets to.
+try { importScripts('./version.js'); } catch (e) {}
 const CACHE_PREFIX = 'keepsake-shell-';
-const CACHE_NAME = CACHE_PREFIX + 'v63';
+const SW_BUILD_TAG = 'v64-20261229125030';
+const CACHE_NAME = CACHE_PREFIX + (self.KEEPSAKE_VERSION ? self.KEEPSAKE_VERSION + '-' : '') + SW_BUILD_TAG;
 const DECODER_CACHE_PREFIX = 'keepsake-audio-codecs-';
 const DECODER_CACHE = DECODER_CACHE_PREFIX + 'v2';
 const DECODER_CACHE_MAX_ENTRIES = 20;
