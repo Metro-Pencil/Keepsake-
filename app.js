@@ -2385,7 +2385,13 @@ function cardHTML(meta) {
         <div class="card-snippet">${escapeHTML(snippet)}</div>
       </div>
       <div class="card-footer">
-        <span class="card-meta">${fmtDate(meta.createdAt || meta.updatedAt)}${typeof meta._bytes === 'number' ? ' \u00b7 ' + formatBytes(meta._bytes + (meta._media || 0)) : ''}</span>
+        <span class="card-meta">${fmtDate(meta.createdAt || meta.updatedAt)}${(() => {
+          const fs = (window.KSFiles && typeof KSFiles.noteStorageStats === 'function') ? KSFiles.noteStorageStats().byNoteId.get(meta.id) : null;
+          const fileBytes = fs ? fs.bytes : 0;
+          const baseBytes = typeof meta._bytes === 'number' ? meta._bytes : 0;
+          const total = baseBytes + (meta._media || 0) + fileBytes;
+          return (typeof meta._bytes === 'number' || fileBytes > 0) ? ' \u00b7 ' + formatBytes(total) : '';
+        })()}</span>
         ${actions}
       </div>
     </article>`;
@@ -5583,7 +5589,7 @@ function openSettings() {
   document.getElementById('settings-b2-appkey').value = c.appKey();
   setB2Status('', '');
   fillClockLine();
-  document.getElementById('settings-version').textContent = (window.KEEPSAKE_VERSION || '1.20.6') + (window.KEEPSAKE_BUILD ? ' · ' + window.KEEPSAKE_BUILD : '');
+  document.getElementById('settings-version').textContent = (window.KEEPSAKE_VERSION || '1.20.7') + (window.KEEPSAKE_BUILD ? ' · ' + window.KEEPSAKE_BUILD : '');
   fillQualitySettings();
   show('overlay-settings');
   renderStorageSection();
@@ -6314,29 +6320,47 @@ function storageUsage() {
   let used = 0;
   let unknown = 0;
   let media = 0;
+  const fileStats = (window.KSFiles && typeof KSFiles.noteStorageStats === 'function')
+    ? KSFiles.noteStorageStats()
+    : { byNoteId: new Map(), totalBytes: 0, totalCount: 0, lockedUnknown: 0 };
+  let accountedFileBytes = 0;
   const sized = [];
   for (const m of notesCache) {
     media += m._media || 0;
+    const fs = fileStats.byNoteId.get(m.id);
+    const fileBytes = fs ? fs.bytes : 0;
+    const fileCount = fs ? fs.count : 0;
+    accountedFileBytes += fileBytes;
     const text = typeof m._bytes === 'number' ? m._bytes : null;
     if (text !== null) used += text; else unknown++;
-    // A note's size is its written part PLUS its photos, audio and video. The list used to rank and show
-    // the written part alone, so a note with 200 photos looked tiny (and could never be the biggest).
-    if (text !== null || m._media > 0) {
+    // A note's size is its written part PLUS inline media PLUS attached folders/files.
+    if (text !== null || m._media > 0 || fileBytes > 0) {
       sized.push({
         title: m.title || m._lockedTitle || 'Untitled',
-        bytes: (text || 0) + (m._media || 0),
+        bytes: (text || 0) + (m._media || 0) + fileBytes,
         text: text || 0,
         media: m._media || 0,
+        files: fileBytes,
+        fileCount,
         counts: m.counts || null,
         locked: m.lockType !== 'none',
       });
     }
   }
+  const extraFilesBytes = Math.max(0, fileStats.totalBytes - accountedFileBytes);
   sized.sort((x, y) => y.bytes - x.bytes);
-  used += media; // photos, audio and video live in the same bucket
+  used += media + fileStats.totalBytes; // inline media + attached folders/files live in the same bucket
   const ratio = limit ? used / limit : 0;
   const zone = ratio > 1 ? 'over' : ratio >= STORAGE_DANGER_RATIO ? 'danger' : ratio >= STORAGE_WARN_RATIO ? 'heavy' : 'ok';
-  return { used, limit, ratio, zone, unknown, media, count: notesCache.length, top: sized.slice(0, 5) };
+  return {
+    used, limit, ratio, zone, unknown, media,
+    files: fileStats.totalBytes,
+    fileCount: fileStats.totalCount,
+    lockedFilesUnknown: fileStats.lockedUnknown,
+    extraFilesBytes,
+    count: notesCache.length,
+    top: sized.slice(0, 5),
+  };
 }
 
 // "48 photos · 2 videos" from the counts a note's metadata carries (notes saved before the counts
@@ -6369,11 +6393,13 @@ function renderStorageSection() {
   }[u.zone];
   let extra = `${u.count} note${u.count === 1 ? '' : 's'}`;
   if (u.unknown) extra += ` \u00b7 ${u.unknown} not measured yet (counted once they\u2019ve synced to this device)`;
+  if (u.lockedFilesUnknown > 0) extra += ` \u00b7 ${u.lockedFilesUnknown} encrypted folder/file item${u.lockedFilesUnknown === 1 ? '' : 's'} counted once unlocked`;
   document.getElementById('storage-message').textContent = (msg ? msg + ' ' : '') + extra + '.';
   document.getElementById('storage-top').innerHTML = u.top.length
     ? u.top.map((t) => {
       const what = countsLabel(t.counts);
-      const detail = [what, t.media > 0 && t.text > 0 ? `${formatBytes(t.text)} text` : ''].filter(Boolean).join(' \u00b7 ');
+      const filesPart = t.files > 0 ? `${t.fileCount} file${t.fileCount === 1 ? '' : 's'} (${formatBytes(t.files)})` : '';
+      const detail = [what, filesPart, (t.media > 0 || t.files > 0) && t.text > 0 ? `${formatBytes(t.text)} text` : ''].filter(Boolean).join(' \u00b7 ');
       return `<li><span class="storage-top-main"><span class="storage-top-title">${escapeHTML(t.title)}</span>` +
         (detail ? `<span class="storage-top-detail">${escapeHTML(detail)}</span>` : '') +
         `</span><span class="storage-top-size">${formatBytes(t.bytes)}</span></li>`;
@@ -6382,8 +6408,10 @@ function renderStorageSection() {
   document.getElementById('storage-top-label').hidden = !u.top.length;
   const mediaLine = document.getElementById('storage-media');
   if (mediaLine) {
-    mediaLine.hidden = !(u.media > 0 || (window.KSMedia && KSMedia.available()));
-    mediaLine.textContent = `Of that, photos, audio and videos take ${formatBytes(u.media)}.`;
+    mediaLine.hidden = !(u.media > 0 || u.files > 0 || (window.KSMedia && KSMedia.available()));
+    mediaLine.textContent = u.files > 0
+      ? `Of that, inline media takes ${formatBytes(u.media)} and attached folders/files take ${formatBytes(u.files)}.`
+      : `Of that, photos, audio and videos take ${formatBytes(u.media)}.`;
   }
 }
 
@@ -9071,7 +9099,7 @@ function init() {
   setupRichText();
   setupMedia();
   setupInk();
-  document.getElementById('version-badge').textContent = 'v' + (window.KEEPSAKE_VERSION || '1.20.6');
+  document.getElementById('version-badge').textContent = 'v' + (window.KEEPSAKE_VERSION || '1.20.7');
 
   // Connectivity: react the moment the browser notices, and keep retrying
   // on a timer since navigator.onLine can't see a connection that's up but

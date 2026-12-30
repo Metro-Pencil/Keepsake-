@@ -2598,6 +2598,29 @@
     },
     closeDB,
     getItem: (id) => itemsById.get(id) || null,
+    noteStorageStats() {
+      const byNoteId = new Map();
+      let totalBytes = 0;
+      let totalCount = 0;
+      let lockedUnknown = 0;
+      for (const r of itemsById.values()) {
+        if (!r || r.type !== 'file') continue;
+        const sz = Number(r.size) || 0;
+        totalBytes += sz;
+        totalCount++;
+        if (r.noteId) {
+          let cur = byNoteId.get(r.noteId);
+          if (!cur) { cur = { bytes: 0, count: 0 }; byNoteId.set(r.noteId, cur); }
+          cur.bytes += sz;
+          cur.count++;
+        }
+      }
+      for (const env of lockedEnvelopes.values()) {
+        if (!env || !env.id || itemsById.has(env.id)) continue;
+        lockedUnknown++;
+      }
+      return { byNoteId, totalBytes, totalCount, lockedUnknown };
+    },
     folderStats,
     fmtBytes,
   };
