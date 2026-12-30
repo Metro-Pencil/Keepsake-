@@ -1,18 +1,18 @@
 // Keepsake — Unified Version & File Sub-Version Manifest
 // Loaded by both the page (index.html) and Service Worker (sw.js).
 (function (root) {
-  root.KEEPSAKE_VERSION = "1.20.5";
-  root.KEEPSAKE_BUILD = "2026-12-30 17:57:19";
+  root.KEEPSAKE_VERSION = "1.20.6";
+  root.KEEPSAKE_BUILD = "2026-12-30 18:24:53";
   root.KEEPSAKE_FILES = {
     "index.html": {
-      "v": "1.20.5.1",
-      "sha": "0c3a7e58",
-      "updatedAt": "2026-12-30 17:57:19"
+      "v": "1.20.6.1",
+      "sha": "f1c0aea0",
+      "updatedAt": "2026-12-30 18:24:53"
     },
     "app.js": {
-      "v": "1.20.5.1",
-      "sha": "a43cc957",
-      "updatedAt": "2026-12-30 17:57:19"
+      "v": "1.20.6.1",
+      "sha": "2820bb0a",
+      "updatedAt": "2026-12-30 18:24:53"
     },
     "b2.js": {
       "v": "1.20.4.1",
@@ -20,9 +20,9 @@
       "updatedAt": "2026-12-29 13:00:02"
     },
     "files.js": {
-      "v": "1.20.5.1",
-      "sha": "39977fb9",
-      "updatedAt": "2026-12-30 17:57:19"
+      "v": "1.20.6.1",
+      "sha": "6074fcfc",
+      "updatedAt": "2026-12-30 18:24:53"
     },
     "video.js": {
       "v": "1.20.3.1",
@@ -65,9 +65,9 @@
       "updatedAt": "2026-12-29 12:50:30"
     },
     "sw.js": {
-      "v": "1.20.5.1",
-      "sha": "b8e8e480",
-      "updatedAt": "2026-12-30 17:57:19"
+      "v": "1.20.6.1",
+      "sha": "13666d0c",
+      "updatedAt": "2026-12-30 18:24:53"
     },
     "manifest.json": {
       "v": "1.20.1.0",

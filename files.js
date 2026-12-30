@@ -982,7 +982,29 @@
 
   function fmtSpeed(bytesPerSec) {
     if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return '';
-    return fmtBytes(bytesPerSec) + '/s';
+    const mbps = (bytesPerSec * 8) / 1000000;
+    const mbpsLabel = mbps >= 10 ? `${mbps.toFixed(0)} Mbps` : `${mbps.toFixed(1)} Mbps`;
+    return `${fmtBytes(bytesPerSec)}/s (${mbpsLabel})`;
+  }
+
+  function fmtEta(remBytes, bytesPerSec) {
+    if (!Number.isFinite(remBytes) || remBytes <= 0 || !Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return '';
+    const sec = Math.round(remBytes / bytesPerSec);
+    if (sec < 2) return '~1s left';
+    if (sec < 60) return `~${sec}s left`;
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    if (m < 60) return s ? `~${m}m ${s}s left` : `~${m}m left`;
+    const h = Math.floor(m / 60);
+    const remM = m % 60;
+    return remM ? `~${h}h ${remM}m left` : `~${h}h left`;
+  }
+
+  function pickUploadChunkBytes(kind, fileSize) {
+    if (kind !== 'video') return CHUNK_BYTES;
+    if (fileSize > 500 * 1024 * 1024) return 8 * 1024 * 1024;
+    if (fileSize > 100 * 1024 * 1024) return 4 * 1024 * 1024;
+    return VIDEO_CHUNK_BYTES;
   }
 
   async function uploadOneFile(file, parentId, noteId, onProgress, opts) {
@@ -998,14 +1020,14 @@
     const mime = guessMime(file.name, file.type);
     const kind = kindOf(mime, file.name);
     const totalBytes = Math.max(1, file.size);
-    const chunkBytes = kind === 'video' ? VIDEO_CHUNK_BYTES : CHUNK_BYTES;
+    const chunkBytes = pickUploadChunkBytes(kind, file.size);
     const partCount = Math.max(1, Math.ceil(file.size / chunkBytes));
     const parts = new Array(partCount);
     const partLoaded = new Float64Array(partCount);
     const uploadedKeys = [];
     const rawWorkers = o.partConcurrency || PART_CONCURRENCY;
-    // 2 MB video chunks only use ~16 MB RAM at 8 workers; 8 MB non-video chunks cap at 6 workers (~48 MB RAM)
-    const memCap = kind === 'video' ? 8 : 6;
+    // Cap workers by chunk size to keep RAM bounded while saturating high-latency links.
+    const memCap = chunkBytes <= 2 * 1024 * 1024 ? 8 : 6;
     const maxWorkers = Math.max(1, Math.min(rawWorkers, memCap, partCount));
 
     const startedAt = Date.now();
@@ -1292,8 +1314,11 @@
           ? root.KSUploadTelemetry.currentBps()
           : 0;
         const rawBps = sessionSum / Math.max(0.15, (Date.now() - batchStartAt) / 1000);
-        const speed = fmtSpeed(liveBps > 0 ? liveBps : rawBps);
-        const speedSuffix = speed ? ` · ${speed}` : '';
+        const effectiveBps = liveBps > 0 ? liveBps : rawBps;
+        const speed = fmtSpeed(effectiveBps);
+        const eta = fmtEta(Math.max(0, totalBatchBytes - totalSum), effectiveBps);
+        const statsSuffix = [speed, eta].filter(Boolean).join(' · ');
+        const speedSuffix = statsSuffix ? ` · ${statsSuffix}` : '';
         const prefix = skippedCount > 0 ? `Resuming (${skippedCount} saved) ` : 'Uploading ';
         if (folderPh) {
           folderPh.update(`${prefix}${doneFiles}/${totalFiles} (${Math.round(frac * 100)}%)${speedSuffix} · ${activeName}`, frac);
@@ -1338,7 +1363,9 @@
               missingLoadedBytes[qPos] = loaded;
               const pctInt = Math.round(frac * 100);
               const spd = fmtSpeed(bps);
-              if (ph) ph.update(`Uploading ${pctInt}%${spd ? ' · ' + spd : ''} · ${fmtBytes(Math.round(f.size * frac))} / ${fmtBytes(f.size)}`, frac);
+              const eta = fmtEta(Math.max(0, f.size - loaded), bps);
+              const stats = [spd, eta].filter(Boolean).join(' · ');
+              if (ph) ph.update(`Uploading ${pctInt}%${stats ? ' · ' + stats : ''} · ${fmtBytes(Math.round(f.size * frac))} / ${fmtBytes(f.size)}`, frac);
               updateBatchProgress(f.name);
             }, { signal: fileSignal, partConcurrency: perFileParts });
 
