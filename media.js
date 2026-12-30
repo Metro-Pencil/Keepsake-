@@ -1194,7 +1194,7 @@
           } else failed.push(info);
         }
       };
-      const VIDEO_PART_CONCURRENCY = 6;
+      const VIDEO_PART_CONCURRENCY = 8;
       let nextIdx = 0;
       let yielded = false;
       let firstErr = null;

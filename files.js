@@ -39,7 +39,7 @@
   let wired = false;
   let busyUpload = false;
   let activeUploadCtrl = null;
-  const PART_CONCURRENCY = 6; // 6 parallel 8 MB chunk uploads -> saturates mobile/fiber bandwidth
+  const PART_CONCURRENCY = 8; // 8 parallel chunk uploads -> overcomes high-latency TCP/preflight overhead
   const FILE_CONCURRENCY = 3; // up to 3 files simultaneously in multi-file/folder batches
   const DOWNLOAD_CONCURRENCY = 4; // parallel 8 MB chunk downloads for fast video/file playback
 
@@ -1004,8 +1004,9 @@
     const partLoaded = new Float64Array(partCount);
     const uploadedKeys = [];
     const rawWorkers = o.partConcurrency || PART_CONCURRENCY;
-    const cappedWorkers = file.size > 32 * 1024 * 1024 ? Math.min(rawWorkers, 3) : rawWorkers;
-    const maxWorkers = Math.max(1, Math.min(cappedWorkers, partCount));
+    // 2 MB video chunks only use ~16 MB RAM at 8 workers; 8 MB non-video chunks cap at 6 workers (~48 MB RAM)
+    const memCap = kind === 'video' ? 8 : 6;
+    const maxWorkers = Math.max(1, Math.min(rawWorkers, memCap, partCount));
 
     const startedAt = Date.now();
     let lastEmitAt = 0;
@@ -1017,7 +1018,10 @@
       let sum = 0;
       for (let i = 0; i < partCount; i++) sum += partLoaded[i];
       const elapsedSec = Math.max(0.15, (now - startedAt) / 1000);
-      onProgress(Math.min(1, sum / totalBytes), sum / elapsedSec, sum);
+      const liveBps = (root.KSUploadTelemetry && typeof root.KSUploadTelemetry.currentBps === 'function')
+        ? root.KSUploadTelemetry.currentBps()
+        : 0;
+      onProgress(Math.min(1, sum / totalBytes), liveBps > 0 ? liveBps : (sum / elapsedSec), sum);
     };
 
     let nextPart = 0;
@@ -1284,8 +1288,11 @@
         let sessionSum = 0;
         for (let i = 0; i < missingLoadedBytes.length; i++) sessionSum += missingLoadedBytes[i];
         const frac = Math.min(1, totalSum / totalBatchBytes);
+        const liveBps = (root.KSUploadTelemetry && typeof root.KSUploadTelemetry.currentBps === 'function')
+          ? root.KSUploadTelemetry.currentBps()
+          : 0;
         const rawBps = sessionSum / Math.max(0.15, (Date.now() - batchStartAt) / 1000);
-        const speed = fmtSpeed(rawBps > 0 ? rawBps : (root.KSUploadTelemetry ? root.KSUploadTelemetry.currentBps() : 0));
+        const speed = fmtSpeed(liveBps > 0 ? liveBps : rawBps);
         const speedSuffix = speed ? ` · ${speed}` : '';
         const prefix = skippedCount > 0 ? `Resuming (${skippedCount} saved) ` : 'Uploading ';
         if (folderPh) {
