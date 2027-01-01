@@ -6,6 +6,10 @@
   const LS_BRANCH = 'ks_gh_branch_v1';
   const LS_PAT = 'ks_gh_pat_v1';
   const LS_JOB = 'ks_deploy_job_v1';
+  const LS_WORKER_REPO = 'ks_gh_worker_repo_v1';
+  const LS_WORKER_BRANCH = 'ks_gh_worker_branch_v1';
+  const LS_WORKER_AUTO = 'ks_gh_worker_auto_v1';
+  const WORKER_WORKFLOW = 'transcode-360p.yml';
   const JSZIP_CDN = 'https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js';
   let pollTimer = null;
 
@@ -71,6 +75,9 @@
       localStorage.removeItem(LS_REPO);
       localStorage.removeItem(LS_BRANCH);
       localStorage.removeItem(LS_JOB);
+      localStorage.removeItem(LS_WORKER_REPO);
+      localStorage.removeItem(LS_WORKER_BRANCH);
+      localStorage.removeItem(LS_WORKER_AUTO);
     } catch (e) {}
   }
 
@@ -693,12 +700,149 @@
     }
   }
 
-  window.KSDeploy = { clearSecrets, runOneClickRepoDeploy, pollDeployActions };
+  function getWorkerConfig() {
+    const repoEl = document.getElementById('gh-worker-repo-input');
+    const brEl = document.getElementById('gh-worker-branch-input');
+    const autoEl = document.getElementById('gh-worker-auto');
+    const repo = (repoEl ? repoEl.value.trim() : '') || (localStorage.getItem(LS_WORKER_REPO) || '').trim();
+    const branch = (brEl ? brEl.value.trim() : '') || (localStorage.getItem(LS_WORKER_BRANCH) || 'main').trim() || 'main';
+    const autoSaved = localStorage.getItem(LS_WORKER_AUTO);
+    const auto = autoEl ? !!autoEl.checked : (autoSaved === null ? true : autoSaved === '1');
+    const pat = readPat();
+    return { repo, branch, auto, pat };
+  }
+
+  function setWorkerUi(pillText, pillTone, htmlMsg) {
+    const pill = document.getElementById('worker-status-pill');
+    const box = document.getElementById('worker-status-box');
+    if (pill) {
+      pill.textContent = pillText;
+      pill.className = 'ks-deploy-pill' + (pillTone ? ' is-' + pillTone : '');
+    }
+    if (box) {
+      box.innerHTML = htmlMsg || '';
+      box.style.display = htmlMsg ? 'block' : 'none';
+    }
+  }
+
+  async function triggerVideoTranscode(fileId, opts) {
+    const o = opts || {};
+    const cfg = getWorkerConfig();
+    if (!cfg.repo || !cfg.pat) {
+      if (o.interactive) notify('Enter your private worker repo and GitHub PAT first.');
+      return false;
+    }
+    if (!o.interactive && !cfg.auto) return false;
+    const mode = fileId ? 'single' : 'all';
+    if (o.interactive) {
+      setWorkerUi('Starting…', 'busy', 'Dispatching 360p transcode workflow to GitHub Actions…');
+    }
+    try {
+      const url = `https://api.github.com/repos/${cfg.repo}/actions/workflows/${WORKER_WORKFLOW}/dispatches`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { ...ghHeaders(cfg.pat), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ref: cfg.branch,
+          inputs: { mode, file_id: fileId ? String(fileId) : '' },
+        }),
+      });
+      if (!res.ok) {
+        const txt = await res.text().catch(() => '');
+        throw new Error(`GitHub Actions dispatch failed (${res.status}): ${txt.slice(0, 140)}`);
+      }
+      if (o.interactive) {
+        setWorkerUi('Queued', 'busy', `Triggered <strong>${escapeHtml(mode === 'all' ? 'Convert all existing videos' : 'Single video')}</strong> on <code>${escapeHtml(cfg.repo)}</code>. Tap Check Status in ~10s, then refresh notes once done.`);
+        notify('360p conversion job started on GitHub Actions.');
+      }
+      return true;
+    } catch (e) {
+      if (o.interactive) {
+        setWorkerUi('Error', 'err', escapeHtml(e && e.message ? e.message : 'Could not trigger worker'));
+        notify(e && e.message ? e.message : 'Could not trigger 360p worker');
+      }
+      return false;
+    }
+  }
+
+  async function checkWorkerStatus(interactive) {
+    const cfg = getWorkerConfig();
+    if (!cfg.repo || !cfg.pat) {
+      setWorkerUi(cfg.repo ? 'Need PAT' : 'Not set', '', '');
+      if (interactive) notify('Enter your private worker repo and GitHub PAT first.');
+      return;
+    }
+    try {
+      const url = `https://api.github.com/repos/${cfg.repo}/actions/workflows/${WORKER_WORKFLOW}/runs?per_page=1`;
+      const res = await fetch(url, { headers: ghHeaders(cfg.pat) });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      const run = data && Array.isArray(data.workflow_runs) ? data.workflow_runs[0] : null;
+      if (!run) {
+        setWorkerUi('Ready', 'ok', 'No runs yet. Tap <strong>Convert all existing videos to 360p</strong> to start.');
+        return;
+      }
+      const st = run.status || '';
+      const conc = run.conclusion || '';
+      const when = run.updated_at ? new Date(run.updated_at).toLocaleString() : '';
+      const link = run.html_url ? ` <a href="${escapeHtml(run.html_url)}" target="_blank" rel="noopener">View run</a>` : '';
+      if (st !== 'completed') {
+        setWorkerUi('Running', 'busy', `360p worker is <strong>${escapeHtml(st)}</strong> (${escapeHtml(when)}).${link}`);
+      } else if (conc === 'success') {
+        setWorkerUi('Done', 'ok', `Last 360p run succeeded (${escapeHtml(when)}).${link}`);
+        if (interactive && window.KSFiles && typeof window.KSFiles.syncMetaFromB2 === 'function') {
+          window.KSFiles.syncMetaFromB2().then(() => {
+            if (typeof window.rerenderFromLocal === 'function') window.rerenderFromLocal();
+          }).catch(() => {});
+        }
+      } else {
+        setWorkerUi(conc || 'Failed', 'err', `Last 360p run ended with <strong>${escapeHtml(conc || 'error')}</strong> (${escapeHtml(when)}).${link}`);
+      }
+    } catch (e) {
+      if (interactive) setWorkerUi('Error', 'err', escapeHtml(e && e.message ? e.message : 'Status check failed'));
+    }
+  }
+
+  function initWorkerUi() {
+    const repoEl = document.getElementById('gh-worker-repo-input');
+    const brEl = document.getElementById('gh-worker-branch-input');
+    const autoEl = document.getElementById('gh-worker-auto');
+    const btnAll = document.getElementById('btn-gh-transcode-all');
+    const btnChk = document.getElementById('btn-gh-transcode-check');
+    if (!repoEl) return;
+    try {
+      repoEl.value = localStorage.getItem(LS_WORKER_REPO) || '';
+      if (brEl) brEl.value = localStorage.getItem(LS_WORKER_BRANCH) || 'main';
+      if (autoEl) {
+        const s = localStorage.getItem(LS_WORKER_AUTO);
+        autoEl.checked = s === null ? true : s === '1';
+      }
+    } catch (e) {}
+    const saveW = () => {
+      try {
+        localStorage.setItem(LS_WORKER_REPO, repoEl.value.trim());
+        if (brEl) localStorage.setItem(LS_WORKER_BRANCH, brEl.value.trim() || 'main');
+        if (autoEl) localStorage.setItem(LS_WORKER_AUTO, autoEl.checked ? '1' : '0');
+      } catch (e) {}
+      if (repoEl.value.trim()) setWorkerUi('Ready', 'ok', '');
+      else setWorkerUi('Not set', '', '');
+    };
+    repoEl.addEventListener('input', saveW);
+    repoEl.addEventListener('change', saveW);
+    if (brEl) { brEl.addEventListener('input', saveW); brEl.addEventListener('change', saveW); }
+    if (autoEl) autoEl.addEventListener('change', saveW);
+    if (btnAll) btnAll.addEventListener('click', () => triggerVideoTranscode('', { interactive: true }));
+    if (btnChk) btnChk.addEventListener('click', () => checkWorkerStatus(true));
+    if (repoEl.value.trim()) setWorkerUi('Ready', 'ok', '');
+  }
+
+  window.KSDeploy = { clearSecrets, runOneClickRepoDeploy, pollDeployActions, triggerVideoTranscode, checkWorkerStatus };
   window.runOneClickRepoDeploy = runOneClickRepoDeploy;
   window.pollDeployActions = pollDeployActions;
+  const bootAllDeployUi = () => { initDeployerUi(); initWorkerUi(); };
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', initDeployerUi);
+    document.addEventListener('DOMContentLoaded', bootAllDeployUi);
   } else {
-    initDeployerUi();
+    bootAllDeployUi();
   }
 })();

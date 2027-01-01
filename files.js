@@ -915,6 +915,11 @@
               await B.deleteObject(p.key).catch(() => {});
             }
           }
+          if (r.preview && Array.isArray(r.preview.parts)) {
+            for (const pp of r.preview.parts) {
+              if (pp && pp.key) await B.deleteObject(pp.key).catch(() => {});
+            }
+          }
           if (r.thumbKey) await B.deleteObject(r.thumbKey).catch(() => {});
         }
         await B.deleteObject(metaKey(r.id)).catch(() => {});
@@ -1128,6 +1133,9 @@
       if (ctx.mode !== 'note' && file.size <= 20 * 1024 * 1024) {
         const cacheSrc = file._isNativePicked ? await file.loadBlob() : file;
         await blobCachePut('file:' + id, cacheSrc, 'file');
+      }
+      if (kind === 'video' && ctx.mode !== 'note' && root.KSDeploy && typeof root.KSDeploy.triggerVideoTranscode === 'function') {
+        root.KSDeploy.triggerVideoTranscode(rec.id, { interactive: false }).catch(() => {});
       }
       return rec;
     } catch (e) {
@@ -1670,8 +1678,16 @@
     clearViewerBlob();
     viewerCurrentFile = rec;
     title.textContent = rec.name;
+    const has360 = !!(rec.preview && Array.isArray(rec.preview.parts) && rec.preview.parts.length > 0);
     const metaEl = el('file-viewer-meta');
-    if (metaEl) metaEl.textContent = [fmtBytes(rec.size || 0), guessMime(rec.name, rec.mime)].filter(Boolean).join(' · ');
+    if (metaEl) {
+      const metaParts = [fmtBytes(rec.size || 0)];
+      if (has360) metaParts.push(`360p stream: ${fmtBytes(rec.preview.size || 0)}`);
+      metaParts.push(guessMime(rec.name, rec.mime));
+      metaEl.textContent = metaParts.filter(Boolean).join(' · ');
+    }
+    const qBtn = el('btn-file-viewer-quality');
+    if (qBtn) { qBtn.hidden = true; qBtn.onclick = null; }
     if (typeof root.show === 'function') root.show('overlay-file-viewer');
     else ov.classList.remove('hidden');
 
@@ -1805,52 +1821,79 @@
         return;
       }
 
-      // 2. WhatsApp-style progressive Range streaming via Service Worker (plays first chunk immediately,
-      //    downloads & decrypts remaining chunks on demand with read-ahead prefetching).
-      const parts = Array.isArray(rec.parts) ? rec.parts : [];
-      if (parts.length > 0 && b2Ready() && root.navigator.onLine && root.KSStream && root.KSStream.canStream()) {
-        try {
-          const B = root.KSB2;
-          const decKey = parts.some((p) => p && p.iv) ? await getDecryptKeyForRec(rec) : null;
+      // 2. WhatsApp-style progressive Range streaming via Service Worker (defaults to 360p stream when
+      //    available, with live 360p <-> Original toggle while Download always saves the full original).
+      const origParts = Array.isArray(rec.parts) ? rec.parts : [];
+      const prevParts = (rec.preview && Array.isArray(rec.preview.parts) && rec.preview.parts.length > 0) ? rec.preview.parts : null;
+      if (origParts.length > 0 && b2Ready() && root.navigator.onLine && root.KSStream && root.KSStream.canStream()) {
+        const B = root.KSB2;
+        const decKey = (origParts.some((p) => p && p.iv) || (prevParts && prevParts.some((p) => p && p.iv)))
+          ? await getDecryptKeyForRec(rec) : null;
+        let use360 = !!prevParts;
+
+        const mountStream = async (resumeAtSec) => {
+          const activeParts = (use360 && prevParts) ? prevParts : origParts;
+          const activeMime = (use360 && prevParts && rec.preview.mime) ? rec.preview.mime : mime;
           const chunks = [];
           let offset = 0;
-          for (const p of parts) {
+          for (const p of activeParts) {
             const plainLen = (p && p.plainN > 0) ? p.plainN : (p && p.iv ? Math.max(0, (p.n || 0) - 16) : (p ? p.n || 0 : 0));
             chunks.push({ offset, len: plainLen });
             offset += plainLen;
           }
-          if (offset > 0 && viewerCurrentFile && viewerCurrentFile.id === rec.id) {
-            const stream = await root.KSStream.createChunkStream({
-              totalSize: offset,
-              mime,
-              chunks,
-              loadChunk: async (idx, streamSig) => {
-                const p = parts[idx];
-                let bytes = await B.getBytes(p.key, { signal: streamSig || sig, timeoutMs: 120000 });
-                if (!bytes || (p.n > 0 && bytes.byteLength !== p.n)) throw new Error('Missing or truncated chunk for ' + rec.name);
-                if (p.h && typeof B.sha256Hex === 'function') {
-                  const gotHash = await B.sha256Hex(bytes);
-                  if (gotHash !== p.h) throw new Error('Integrity check failed for ' + rec.name);
-                }
-                if (p.iv && B.crypto) {
-                  bytes = await B.crypto.decryptBytes(p.iv, bytes, decKey);
-                }
-                return bytes;
-              },
-            });
-            if (stream) {
-              if (!viewerCurrentFile || viewerCurrentFile.id !== rec.id) {
-                stream.revoke();
-                if (posterUrl) { try { URL.revokeObjectURL(posterUrl); } catch (_) {} }
-                return;
+          if (!(offset > 0) || !viewerCurrentFile || viewerCurrentFile.id !== rec.id) return false;
+          stopViewerMediaElements(body);
+          if (viewerStreamRevoke) { try { viewerStreamRevoke(); } catch (_) {} viewerStreamRevoke = null; }
+          const stream = await root.KSStream.createChunkStream({
+            totalSize: offset,
+            mime: activeMime,
+            chunks,
+            loadChunk: async (idx, streamSig) => {
+              const p = activeParts[idx];
+              let bytes = await B.getBytes(p.key, { signal: streamSig || sig, timeoutMs: 120000 });
+              if (!bytes || (p.n > 0 && bytes.byteLength !== p.n)) throw new Error('Missing or truncated chunk for ' + rec.name);
+              if (p.h && typeof B.sha256Hex === 'function') {
+                const gotHash = await B.sha256Hex(bytes);
+                if (gotHash !== p.h) throw new Error('Integrity check failed for ' + rec.name);
               }
-              viewerStreamRevoke = stream.revoke;
-              const posterAttr = posterUrl ? ` poster="${posterUrl}"` : '';
-              body.innerHTML = `<video class="fv-video" controls autoplay playsinline preload="auto"${posterAttr} src="${stream.url}"></video>`;
-              bindPosterRevoke(body.querySelector('video.fv-video'));
-              return;
-            }
+              if (p.iv && B.crypto) {
+                bytes = await B.crypto.decryptBytes(p.iv, bytes, decKey);
+              }
+              return bytes;
+            },
+          });
+          if (!stream) return false;
+          if (!viewerCurrentFile || viewerCurrentFile.id !== rec.id) {
+            stream.revoke();
+            return false;
           }
+          viewerStreamRevoke = stream.revoke;
+          const posterAttr = posterUrl ? ` poster="${posterUrl}"` : '';
+          body.innerHTML = `<video class="fv-video" controls autoplay playsinline preload="auto"${posterAttr} src="${stream.url}"></video>`;
+          const vEl = body.querySelector('video.fv-video');
+          if (vEl && resumeAtSec > 0) {
+            vEl.addEventListener('loadedmetadata', () => {
+              try { if (isFinite(vEl.duration) && resumeAtSec < vEl.duration) vEl.currentTime = resumeAtSec; } catch (_) {}
+            }, { once: true });
+          }
+          bindPosterRevoke(vEl);
+          if (qBtn && prevParts) {
+            qBtn.hidden = false;
+            qBtn.textContent = use360 ? '360p · Switch to HD' : 'Original · Switch to 360p';
+          }
+          return true;
+        };
+
+        try {
+          if (qBtn && prevParts) {
+            qBtn.onclick = async () => {
+              const curV = body.querySelector('video.fv-video');
+              const curTime = curV && isFinite(curV.currentTime) ? curV.currentTime : 0;
+              use360 = !use360;
+              await mountStream(curTime);
+            };
+          }
+          if (await mountStream(0)) return;
         } catch (streamErr) {
           if (isAbortErr(streamErr) || (sig && sig.aborted)) {
             if (posterUrl) { try { URL.revokeObjectURL(posterUrl); } catch (_) {} }
@@ -2032,10 +2075,14 @@
         const hasThumb = !!r.thumbKey;
         if (isVideo) {
           const stateCls = hasThumb ? 'is-loading' : 'is-no-thumb';
+          const has360 = !!(r.preview && Array.isArray(r.preview.parts) && r.preview.parts.length > 0);
+          const qBadge = has360 ? `<span class="ks-fg-qbadge">360p</span>` : '';
+          const titleTip = has360 ? `${r.name} (${fmtBytes(r.size)} · 360p stream ${fmtBytes(r.preview.size || 0)})` : r.name;
           return (
-            `<button type="button" class="photo-tile ${stateCls} ks-fg-tile ks-fg-video" data-file-id="${escapeHtml(r.id)}" data-kind="video" title="${escapeHtml(r.name)}" aria-label="Video: ${escapeHtml(r.name)}">` +
+            `<button type="button" class="photo-tile ${stateCls} ks-fg-tile ks-fg-video" data-file-id="${escapeHtml(r.id)}" data-kind="video" title="${escapeHtml(titleTip)}" aria-label="Video: ${escapeHtml(r.name)}">` +
               `<img alt="${escapeHtml(r.name)}">` +
               VIDEO_PLAY_ICON_SVG +
+              qBadge +
               `<span class="photo-size">${escapeHtml(fmtBytes(r.size))}</span>` +
             `</button>`
           );
@@ -2602,24 +2649,35 @@
       const byNoteId = new Map();
       let totalBytes = 0;
       let totalCount = 0;
+      let previewBytes = 0;
+      let previewCount = 0;
       let lockedUnknown = 0;
       for (const r of itemsById.values()) {
         if (!r || r.type !== 'file') continue;
         const sz = Number(r.size) || 0;
+        const psz = (r.preview && Array.isArray(r.preview.parts) && r.preview.parts.length > 0) ? (Number(r.preview.size) || 0) : 0;
         totalBytes += sz;
         totalCount++;
+        if (psz > 0) {
+          previewBytes += psz;
+          previewCount++;
+        }
         if (r.noteId) {
           let cur = byNoteId.get(r.noteId);
-          if (!cur) { cur = { bytes: 0, count: 0 }; byNoteId.set(r.noteId, cur); }
+          if (!cur) { cur = { bytes: 0, count: 0, previewBytes: 0, previewCount: 0 }; byNoteId.set(r.noteId, cur); }
           cur.bytes += sz;
           cur.count++;
+          if (psz > 0) {
+            cur.previewBytes += psz;
+            cur.previewCount++;
+          }
         }
       }
       for (const env of lockedEnvelopes.values()) {
         if (!env || !env.id || itemsById.has(env.id)) continue;
         lockedUnknown++;
       }
-      return { byNoteId, totalBytes, totalCount, lockedUnknown };
+      return { byNoteId, totalBytes, totalCount, previewBytes, previewCount, lockedUnknown };
     },
     folderStats,
     fmtBytes,

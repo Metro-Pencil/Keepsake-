@@ -3209,6 +3209,29 @@ ks-file.ks-file-card.has-gallery:hover {
 .ks-fg-tile.ks-fg-video:active .ks-fg-play {
   transform: translate(-50%, -50%) scale(0.95);
 }
+.ks-fg-qbadge {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  background: rgba(20, 20, 16, 0.72);
+  color: #fff;
+  font-size: 0.625rem;
+  line-height: 1;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  padding: 3px 5px;
+  border-radius: 5px;
+  pointer-events: none;
+}
+.ks-worker-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0 12px;
+  font-size: 0.85rem;
+  color: var(--ink);
+  cursor: pointer;
+}
 @media (max-width: 359px) { .ks-fg-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (min-width: 600px) { .ks-fg-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
 @media (min-width: 860px) { .ks-fg-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; } }
@@ -3605,7 +3628,7 @@ ks-upload-ph.ks-up-photo .ks-up-status {
   <div class="top-inner">
     <div class="brand">
       <h1 class="brand-mark">Keepsake</h1>
-      <span class="version-badge" id="version-badge">v1.20.7</span>
+      <span class="version-badge" id="version-badge">v1.20.9</span>
       <span class="sync-status hidden" id="sync-status" role="status" aria-live="polite"></span>
       <button class="storage-pill" id="storage-pill" type="button" data-zone="heavy" hidden>
         <span class="storage-pill-icon" id="storage-pill-icon" aria-hidden="true"></span>
@@ -4169,6 +4192,27 @@ ks-upload-ph.ks-up-photo .ks-up-status {
         <div class="ks-deploy-box" id="deploy-status-box"></div>
       </section>
 
+      <section class="ks-deploy-card" id="card-video-worker" aria-labelledby="worker-heading">
+        <div class="ks-deploy-head">
+          <div class="field-label" id="worker-heading" style="margin:0;">360p Video Stream Worker</div>
+          <span class="ks-deploy-pill" id="worker-status-pill">Not set</span>
+        </div>
+        <p class="hint" style="margin-top:0;">Optional private GitHub Actions worker that converts unlocked videos into fast-start <strong>360p</strong> streams (plus thumbnails) in Backblaze B2 while keeping full originals for downloads.</p>
+        <div class="ks-deploy-grid">
+          <input type="text" id="gh-worker-repo-input" placeholder="owner/keepsake-worker (private repo)" autocomplete="off" aria-label="Private worker GitHub repository">
+          <input type="text" id="gh-worker-branch-input" placeholder="main" autocomplete="off" aria-label="Worker repository branch">
+        </div>
+        <label class="ks-worker-check">
+          <input type="checkbox" id="gh-worker-auto" checked>
+          <span>Auto-convert newly uploaded unlocked videos to 360p</span>
+        </label>
+        <div class="btn-row">
+          <button type="button" class="btn btn-primary" id="btn-gh-transcode-all">Convert all existing videos to 360p</button>
+          <button type="button" class="btn btn-ghost" id="btn-gh-transcode-check">Check Status</button>
+        </div>
+        <div class="ks-deploy-box" id="worker-status-box"></div>
+      </section>
+
       <div class="field" style="margin-top: 22px; padding-top: 16px; border-top: 1px solid var(--line);">
         <div class="field-label" id="appshell-heading">App shell</div>
         <div class="btn-row">
@@ -4392,6 +4436,7 @@ ks-upload-ph.ks-up-photo .ks-up-status {
       <p class="fv-meta" id="file-viewer-meta"></p>
       <div class="fv-actions">
         <button type="button" class="btn btn-primary" id="btn-file-viewer-download">Download</button>
+        <button type="button" class="btn btn-ghost" id="btn-file-viewer-quality" hidden>360p</button>
         <button type="button" class="btn btn-ghost" id="btn-file-viewer-rename">Rename</button>
         <button type="button" class="btn btn-ghost" id="btn-file-viewer-delete">Delete</button>
       </div>

@@ -2387,7 +2387,7 @@ function cardHTML(meta) {
       <div class="card-footer">
         <span class="card-meta">${fmtDate(meta.createdAt || meta.updatedAt)}${(() => {
           const fs = (window.KSFiles && typeof KSFiles.noteStorageStats === 'function') ? KSFiles.noteStorageStats().byNoteId.get(meta.id) : null;
-          const fileBytes = fs ? fs.bytes : 0;
+          const fileBytes = fs ? (fs.bytes + (fs.previewBytes || 0)) : 0;
           const baseBytes = typeof meta._bytes === 'number' ? meta._bytes : 0;
           const total = baseBytes + (meta._media || 0) + fileBytes;
           return (typeof meta._bytes === 'number' || fileBytes > 0) ? ' \u00b7 ' + formatBytes(total) : '';
@@ -4488,6 +4488,7 @@ function openEditorWithContent(meta, content, opts) {
   }
   seedSyncStateImages(editingNoteId, openedSnapshot);
   show('overlay-editor');
+  pumpAudioQueue();
   // No auto-focus here on purpose — opening a note (new or existing)
   // should never force the keyboard open by itself. It comes up only
   // once the person actually taps into the title or body.
@@ -5589,7 +5590,7 @@ function openSettings() {
   document.getElementById('settings-b2-appkey').value = c.appKey();
   setB2Status('', '');
   fillClockLine();
-  document.getElementById('settings-version').textContent = (window.KEEPSAKE_VERSION || '1.20.7') + (window.KEEPSAKE_BUILD ? ' · ' + window.KEEPSAKE_BUILD : '');
+  document.getElementById('settings-version').textContent = (window.KEEPSAKE_VERSION || '1.20.9') + (window.KEEPSAKE_BUILD ? ' · ' + window.KEEPSAKE_BUILD : '');
   fillQualitySettings();
   show('overlay-settings');
   renderStorageSection();
@@ -6322,7 +6323,7 @@ function storageUsage() {
   let media = 0;
   const fileStats = (window.KSFiles && typeof KSFiles.noteStorageStats === 'function')
     ? KSFiles.noteStorageStats()
-    : { byNoteId: new Map(), totalBytes: 0, totalCount: 0, lockedUnknown: 0 };
+    : { byNoteId: new Map(), totalBytes: 0, totalCount: 0, previewBytes: 0, previewCount: 0, lockedUnknown: 0 };
   let accountedFileBytes = 0;
   const sized = [];
   for (const m of notesCache) {
@@ -6330,18 +6331,22 @@ function storageUsage() {
     const fs = fileStats.byNoteId.get(m.id);
     const fileBytes = fs ? fs.bytes : 0;
     const fileCount = fs ? fs.count : 0;
+    const previewBytes = fs ? (fs.previewBytes || 0) : 0;
+    const previewCount = fs ? (fs.previewCount || 0) : 0;
     accountedFileBytes += fileBytes;
     const text = typeof m._bytes === 'number' ? m._bytes : null;
     if (text !== null) used += text; else unknown++;
-    // A note's size is its written part PLUS inline media PLUS attached folders/files.
-    if (text !== null || m._media > 0 || fileBytes > 0) {
+    // A note's size is its written part PLUS inline media PLUS attached folders/files PLUS 360p previews.
+    if (text !== null || m._media > 0 || fileBytes > 0 || previewBytes > 0) {
       sized.push({
         title: m.title || m._lockedTitle || 'Untitled',
-        bytes: (text || 0) + (m._media || 0) + fileBytes,
+        bytes: (text || 0) + (m._media || 0) + fileBytes + previewBytes,
         text: text || 0,
         media: m._media || 0,
         files: fileBytes,
         fileCount,
+        previewBytes,
+        previewCount,
         counts: m.counts || null,
         locked: m.lockType !== 'none',
       });
@@ -6349,13 +6354,15 @@ function storageUsage() {
   }
   const extraFilesBytes = Math.max(0, fileStats.totalBytes - accountedFileBytes);
   sized.sort((x, y) => y.bytes - x.bytes);
-  used += media + fileStats.totalBytes; // inline media + attached folders/files live in the same bucket
+  used += media + fileStats.totalBytes + (fileStats.previewBytes || 0);
   const ratio = limit ? used / limit : 0;
   const zone = ratio > 1 ? 'over' : ratio >= STORAGE_DANGER_RATIO ? 'danger' : ratio >= STORAGE_WARN_RATIO ? 'heavy' : 'ok';
   return {
     used, limit, ratio, zone, unknown, media,
     files: fileStats.totalBytes,
     fileCount: fileStats.totalCount,
+    previewBytes: fileStats.previewBytes || 0,
+    previewCount: fileStats.previewCount || 0,
     lockedFilesUnknown: fileStats.lockedUnknown,
     extraFilesBytes,
     count: notesCache.length,
@@ -6399,7 +6406,8 @@ function renderStorageSection() {
     ? u.top.map((t) => {
       const what = countsLabel(t.counts);
       const filesPart = t.files > 0 ? `${t.fileCount} file${t.fileCount === 1 ? '' : 's'} (${formatBytes(t.files)})` : '';
-      const detail = [what, filesPart, (t.media > 0 || t.files > 0) && t.text > 0 ? `${formatBytes(t.text)} text` : ''].filter(Boolean).join(' \u00b7 ');
+      const prevPart = t.previewCount > 0 ? `${t.previewCount} × 360p (${formatBytes(t.previewBytes)})` : '';
+      const detail = [what, filesPart, prevPart, (t.media > 0 || t.files > 0) && t.text > 0 ? `${formatBytes(t.text)} text` : ''].filter(Boolean).join(' \u00b7 ');
       return `<li><span class="storage-top-main"><span class="storage-top-title">${escapeHTML(t.title)}</span>` +
         (detail ? `<span class="storage-top-detail">${escapeHTML(detail)}</span>` : '') +
         `</span><span class="storage-top-size">${formatBytes(t.bytes)}</span></li>`;
@@ -6408,10 +6416,12 @@ function renderStorageSection() {
   document.getElementById('storage-top-label').hidden = !u.top.length;
   const mediaLine = document.getElementById('storage-media');
   if (mediaLine) {
-    mediaLine.hidden = !(u.media > 0 || u.files > 0 || (window.KSMedia && KSMedia.available()));
-    mediaLine.textContent = u.files > 0
-      ? `Of that, inline media takes ${formatBytes(u.media)} and attached folders/files take ${formatBytes(u.files)}.`
-      : `Of that, photos, audio and videos take ${formatBytes(u.media)}.`;
+    mediaLine.hidden = !(u.media > 0 || u.files > 0 || u.previewBytes > 0 || (window.KSMedia && KSMedia.available()));
+    const parts = [];
+    if (u.media > 0 || u.files === 0) parts.push(`inline media takes ${formatBytes(u.media)}`);
+    if (u.files > 0) parts.push(`attached folders/files take ${formatBytes(u.files)}`);
+    if (u.previewCount > 0) parts.push(`360p video streams take ${formatBytes(u.previewBytes)} (${u.previewCount} video${u.previewCount === 1 ? '' : 's'})`);
+    mediaLine.textContent = `Of that, ${parts.join(', ')}.`;
   }
 }
 
@@ -6687,7 +6697,7 @@ const audioLoadPending = new Map();   // clip id -> Promise<Blob>
 const audioLoadFailed = new Set();    // clip ids that failed to load (tap to retry)
 let audioLoadQueue = [];              // [{ id, noteId, token }]
 let audioLoadActive = 0;
-const AUDIO_LOAD_CONCURRENCY = 2;
+const AUDIO_LOAD_CONCURRENCY = 4;
 let audioPrioritizedId = null;        // clip id user explicitly tapped while loading
 let pendingAutoplayClipId = null;     // clip id to auto-play the moment it finishes loading
 
@@ -6843,7 +6853,13 @@ function hydrateAudioChips(root) {
     for (const id of lazyIds) {
       audioLoadQueue.push({ id, noteId: targetNoteId, token: myLoadToken });
     }
-    pumpAudioQueue();
+    if (editorShowing(targetNoteId)) {
+      pumpAudioQueue();
+    } else {
+      setTimeout(() => {
+        if (audioLoadToken === myLoadToken && editorShowing(targetNoteId)) pumpAudioQueue();
+      }, 0);
+    }
   }
   if (amrIds.length && window.KSAmr) {
     const targetNoteId = editingNoteId;
@@ -9099,7 +9115,7 @@ function init() {
   setupRichText();
   setupMedia();
   setupInk();
-  document.getElementById('version-badge').textContent = 'v' + (window.KEEPSAKE_VERSION || '1.20.7');
+  document.getElementById('version-badge').textContent = 'v' + (window.KEEPSAKE_VERSION || '1.20.9');
 
   // Connectivity: react the moment the browser notices, and keep retrying
   // on a timer since navigator.onLine can't see a connection that's up but
