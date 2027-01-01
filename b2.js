@@ -29,6 +29,7 @@
   };
   const enc = new TextEncoder();
   const dec = new TextDecoder();
+  const TAB_SESSION_ID = 'tab-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
   const EMPTY_SHA = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   // A media file is 32 hex characters. A video is stored as many small parts, each named
@@ -210,10 +211,13 @@
   }
 
   function xmlUnescape(s) {
-    return String(s || '')
-      .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
-      .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(parseInt(d, 10)))
-      .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+    const named = { lt: '<', gt: '>', quot: '"', apos: "'", amp: '&' };
+    return String(s || '').replace(/&(?:#x([0-9a-f]+)|#(\d+)|(lt|gt|quot|apos|amp));/gi, (m, hex, decStr, ent) => {
+      if (ent) return named[ent.toLowerCase()] || m;
+      const cp = hex ? parseInt(hex, 16) : parseInt(decStr, 10);
+      if (!Number.isFinite(cp) || cp < 0 || cp > 0x10FFFF) return m;
+      return String.fromCodePoint(cp);
+    });
   }
 
   function nowAmzDate() {
@@ -707,6 +711,24 @@
     return putBytes(key, bytes, await sha256Hex(bytes), onProgress);
   }
 
+  async function putTextIfNoneMatch(key, text, opts) {
+    const bytes = enc.encode(text);
+    const sha = await sha256Hex(bytes);
+    const res = await s3('PUT', key, {
+      ...(opts || {}),
+      body: bytes,
+      payloadHash: sha,
+      signHeaders: { ...((opts && opts.signHeaders) || {}), 'if-none-match': '*' },
+    });
+    if (res.status === 412) {
+      const err = new Error('Object already exists.');
+      err.status = 412;
+      err.preconditionFailed = true;
+      throw err;
+    }
+    if (!res.ok) throw await errorFromResponse(res);
+  }
+
   async function deleteObject(key) {
     const res = await s3('DELETE', key);
     if (!res.ok && res.status !== 404) throw await errorFromResponse(res);
@@ -985,16 +1007,18 @@
     const { meta: existing } = await readMetaWithEtag(id); // also refreshes the server clock
     const clientId = (typeof body.deviceId === 'string' && body.deviceId) ? body.deviceId : getClientId();
     const sameDevice = !!(existing && existing.updatedBy && existing.updatedBy === clientId);
-    // Optimistic concurrency check: if another device saved a newer revision since this edit began,
-    // surface a 409 conflict instead of silently overwriting it (unless explicitly forced).
-    // Edits whose latest server revision was written by this exact same device never conflict.
-    if (existing && !existing.corrupted && !body.forceOverwrite && !sameDevice) {
+    const sameTab = sameDevice && !!existing.updatedByTab && existing.updatedByTab === TAB_SESSION_ID;
+    // Optimistic concurrency check: if another device or another open tab on this device saved a newer
+    // revision since this edit began, surface a 409 conflict instead of silently overwriting it.
+    if (existing && !existing.corrupted && !body.forceOverwrite && !sameTab) {
       const hasBaseRev = Number.isFinite(body.baseRev);
       const hasBaseUpdated = Number.isFinite(body.baseUpdatedAt);
       const revConflict = hasBaseRev && Number.isFinite(existing.rev) && existing.rev > body.baseRev;
       const timeConflict = !hasBaseRev && hasBaseUpdated && existing.updatedAt && existing.updatedAt > body.baseUpdatedAt;
       if (revConflict || timeConflict) {
-        const err = new Error('This note was updated on another device since you opened it.');
+        const err = new Error(sameDevice
+          ? 'This note was updated in another tab on this device since you opened it.'
+          : 'This note was updated on another device since you opened it.');
         err.status = 409;
         err.conflict = true;
         err.serverMeta = existing;
@@ -1006,6 +1030,7 @@
     const encContentObj = await e2ee.encryptJson(body.content);
     const contentBytes = enc.encode(JSON.stringify(encContentObj));
     const meta = metaFromBody(existing && !existing.corrupted ? existing : null, { ...body, id, deviceId: clientId }, now, plainContentBytes.length);
+    meta.updatedByTab = TAB_SESSION_ID;
 
     // Write immutable revisioned content/vault objects before atomically flipping meta/{id}.json,
     // so an interrupted save or concurrent reader never sees half-updated content paired with old meta.
@@ -1160,7 +1185,7 @@
     crypto: e2ee,
     testConnection,
     // storage primitives (also used by media.js)
-    getBytes, getBytesOrNull, getRange, getText, putBytes, putText, deleteObject, listAll, sha256Hex, objectSize, verifyStored,
+    getBytes, getBytesOrNull, getRange, getText, putBytes, putText, putTextIfNoneMatch, deleteObject, listAll, sha256Hex, objectSize, verifyStored,
     // notes
     listNotes, getNote, saveNote, deleteNote, getVault, exportNote,
     // media
@@ -1291,16 +1316,30 @@
         return null;
       }
 
+      const activeReqs = new Map();
       port.onmessage = async (ev) => {
         const msg = ev.data;
         if (!msg || typeof msg !== 'object') return;
-        if (msg.type === 'abort') return;
+        if (msg.type === 'abort') {
+          const reqAc = activeReqs.get(msg.reqId);
+          if (reqAc) {
+            try { reqAc.abort(); } catch {}
+            activeReqs.delete(msg.reqId);
+          }
+          return;
+        }
         if (msg.type !== 'range') return;
         const { reqId, start, end } = msg;
+        const reqAc = typeof root.AbortController === 'function' ? new root.AbortController() : null;
+        if (reqAc) activeReqs.set(reqId, reqAc);
         try {
           const idxs = findChunksForRange(start, end);
           if (!idxs.length) throw new Error('Requested byte range out of bounds');
           const loaded = await Promise.all(idxs.map((i) => getChunk(i)));
+          if (reqAc && reqAc.signal.aborted) {
+            const ae = new Error('Aborted'); ae.name = 'AbortError';
+            throw ae;
+          }
           prefetchAhead(idxs[idxs.length - 1]);
           const outLen = end - start + 1;
           const out = new Uint8Array(outLen);
@@ -1318,7 +1357,9 @@
           const finalBuf = writePos === outLen ? out.buffer : out.slice(0, writePos).buffer;
           port.postMessage({ reqId, buf: finalBuf }, [finalBuf]);
         } catch (e) {
-          try { port.postMessage({ reqId, error: (e && e.message) || 'Stream read failed' }); } catch {}
+          if (!closed && !(reqAc && reqAc.signal.aborted)) { try { port.postMessage({ reqId, error: (e && e.message) || 'Stream read failed' }); } catch {} }
+        } finally {
+          activeReqs.delete(reqId);
         }
       };
 

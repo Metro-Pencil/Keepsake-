@@ -46,15 +46,24 @@
     try { localStorage.setItem(LS_JOB, JSON.stringify(job)); } catch (e) {}
   }
 
+  const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+  const isSafeGitHubUrl = (u) => typeof u === 'string' && /^https:\/\/github\.com\//i.test(u);
+
+  function assertSafeZipPath(relPath) {
+    if (!relPath || relPath.startsWith('/') || relPath.startsWith('\\') || relPath.includes('\\') || relPath.includes('\0') || relPath.split('/').includes('..')) {
+      throw new Error('Unsafe ZIP entry path rejected: ' + relPath);
+    }
+  }
+
   function readPat() {
     try {
-      const saved = localStorage.getItem(LS_PAT);
-      if (saved) return saved;
       const sess = sessionStorage.getItem(LS_PAT);
-      if (sess) {
-        localStorage.setItem(LS_PAT, sess);
-        sessionStorage.removeItem(LS_PAT);
-        return sess;
+      if (sess) return sess;
+      const legacy = localStorage.getItem(LS_PAT);
+      if (legacy) {
+        sessionStorage.setItem(LS_PAT, legacy);
+        localStorage.removeItem(LS_PAT);
+        return legacy;
       }
       return '';
     } catch (e) { return ''; }
@@ -62,9 +71,9 @@
 
   function writePat(pat) {
     try {
-      sessionStorage.removeItem(LS_PAT);
-      if (pat) localStorage.setItem(LS_PAT, pat);
-      else localStorage.removeItem(LS_PAT);
+      localStorage.removeItem(LS_PAT);
+      if (pat) sessionStorage.setItem(LS_PAT, pat);
+      else sessionStorage.removeItem(LS_PAT);
     } catch (e) {}
   }
 
@@ -174,9 +183,7 @@
       const relPath = dec.decode(buf.subarray(pos + 46, pos + 46 + nameLen));
       pos += 46 + nameLen + extraLen + commentLen;
       if (!relPath || relPath.endsWith('/')) continue;
-      if (relPath.startsWith('/') || relPath.startsWith('\\') || relPath.includes('\0') || relPath.split(/[\/]/).includes('..')) {
-        throw new Error('Unsafe ZIP entry path rejected: ' + relPath);
-      }
+      assertSafeZipPath(relPath);
       if (relPath.startsWith('__MACOSX/') || relPath.includes('/.DS_Store') || relPath === '.DS_Store') continue;
       if (localOffset + 30 > buf.length || dv.getUint32(localOffset, true) !== 0x04034b50) {
         throw new Error('Corrupt ZIP entry: ' + relPath);
@@ -213,6 +220,7 @@
     const list = [];
     zip.forEach((relPath, entry) => {
       if (entry.dir) return;
+      assertSafeZipPath(relPath);
       if (relPath.startsWith('__MACOSX/') || relPath.includes('/.DS_Store') || relPath === '.DS_Store') return;
       list.push({ relPath, entry });
     });
@@ -299,7 +307,7 @@
       const stTxt = r.conclusion ? (r.status + ' · ' + r.conclusion.toUpperCase()) : String(r.status || 'queued').toUpperCase();
       actionHtml = '<span class="ks-deploy-pill ' + cls + '">' + escapeHtml(stTxt) + '</span> ' +
         (r.name ? ('<strong>' + escapeHtml(r.name) + '</strong> ') : '') +
-        (r.html_url ? ('<a href="' + escapeHtml(r.html_url) + '" target="_blank" rel="noopener">Open Action</a>') : '') +
+        (isSafeGitHubUrl(r.html_url) ? ('<a href="' + escapeHtml(r.html_url) + '" target="_blank" rel="noopener noreferrer">Open Action</a>') : '') +
         (r.errorDetail ? ('<div class="ks-deploy-err">' + escapeHtml(r.errorDetail) + '</div>') : '');
     } else if (job.stage === 'done' && job.commitSha) {
       actionHtml = '<span class="ks-deploy-pill warn">QUEUED</span> <span class="hint">Waiting for GitHub Actions / Pages to pick up <code>' + escapeHtml(job.commitSha.slice(0, 7)) + '</code>…</span>';
@@ -329,12 +337,15 @@
       '</div>';
   }
 
+  let pollInFlight = false;
   async function pollDeployActions(manual) {
+    if (pollInFlight) return;
     const job = loadJob();
-    if (!job || !job.repo || !job.commitSha) {
+    if (!job || !job.repo || !REPO_SLUG_RE.test(job.repo) || !job.commitSha) {
       if (manual) notify('No recent deploy commit to check.');
       return;
     }
+    pollInFlight = true;
     const cfg = getGhConfig();
     try {
       const res = await ghFetchRetry(
@@ -387,6 +398,8 @@
       }
     } catch (err) {
       if (manual) notify('Actions check failed: ' + err.message);
+    } finally {
+      pollInFlight = false;
     }
   }
 
@@ -415,7 +428,7 @@
       return;
     }
     const cfg = getGhConfig();
-    if (!cfg.repo || !cfg.repo.includes('/')) {
+    if (!cfg.repo || !REPO_SLUG_RE.test(cfg.repo)) {
       notify('Enter GitHub repo as owner/repo.');
       return;
     }
@@ -551,7 +564,7 @@
       const filesToDelete = Object.keys(remoteTreeMap).filter((p) => {
         if (zipPathSet.has(p)) return false;
         if (p.includes('/') || p.startsWith('.')) return false;
-        return /\.(js|woff2)$/i.test(p) || /^icon-\d+.*\.png$/i.test(p);
+        return /^(keepsake-|ks-|app|b2|files|video|player|media|devices|offline|amr|amr-worker|deploy|sw|version)[a-z0-9._-]*\.js$/i.test(p) || /\.woff2$/i.test(p) || /^icon-\d+.*\.png$/i.test(p);
       });
       const skippedCount = files.length - filesToUpload.length;
       if (skippedCount > 0) job.sanityChecks.push(skippedCount + ' unchanged skipped');
@@ -673,14 +686,17 @@
     try {
       if (repoEl) repoEl.value = localStorage.getItem(LS_REPO) || guessDefaultRepo();
       if (brEl) brEl.value = localStorage.getItem(LS_BRANCH) || 'main';
-      if (patEl) patEl.value = readPat();
+      if (patEl) {
+        patEl.value = '';
+        patEl.placeholder = readPat() ? 'Saved for this session (leave blank to keep)' : 'ghp_...';
+      }
     } catch (e) {}
 
     const persistGhInputs = () => {
       try {
         if (repoEl && repoEl.value.trim()) localStorage.setItem(LS_REPO, repoEl.value.trim());
         if (brEl && brEl.value.trim()) localStorage.setItem(LS_BRANCH, brEl.value.trim());
-        if (patEl) {
+        if (patEl && patEl.value.trim()) {
           writePat(patEl.value.trim());
         }
       } catch (e) {}
@@ -717,7 +733,9 @@
     const box = document.getElementById('worker-status-box');
     if (pill) {
       pill.textContent = pillText;
-      pill.className = 'ks-deploy-pill' + (pillTone ? ' is-' + pillTone : '');
+      const toneMap = { ok: 'ok', warn: 'warn', busy: 'warn', err: 'err' };
+      const mapped = toneMap[pillTone] || '';
+      pill.className = 'ks-deploy-pill' + (mapped ? ' ' + mapped : '');
     }
     if (box) {
       box.innerHTML = htmlMsg || '';
@@ -728,8 +746,8 @@
   async function triggerVideoTranscode(fileId, opts) {
     const o = opts || {};
     const cfg = getWorkerConfig();
-    if (!cfg.repo || !cfg.pat) {
-      if (o.interactive) notify('Enter your private worker repo and GitHub PAT first.');
+    if (!cfg.repo || !REPO_SLUG_RE.test(cfg.repo) || !cfg.pat) {
+      if (o.interactive) notify('Enter a valid worker repo (owner/repo) and GitHub PAT first.');
       return false;
     }
     if (!o.interactive && !cfg.auto) return false;
@@ -785,7 +803,7 @@
       const st = run.status || '';
       const conc = run.conclusion || '';
       const when = run.updated_at ? new Date(run.updated_at).toLocaleString() : '';
-      const link = run.html_url ? ` <a href="${escapeHtml(run.html_url)}" target="_blank" rel="noopener">View run</a>` : '';
+      const link = isSafeGitHubUrl(run.html_url) ? ` <a href="${escapeHtml(run.html_url)}" target="_blank" rel="noopener noreferrer">View run</a>` : '';
       if (st !== 'completed') {
         setWorkerUi('Running', 'busy', `360p worker is <strong>${escapeHtml(st)}</strong> (${escapeHtml(when)}).${link}`);
       } else if (conc === 'success') {

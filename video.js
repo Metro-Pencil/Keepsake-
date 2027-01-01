@@ -72,7 +72,7 @@
       w: Math.floor(num(raw.w, 16384)),
       h: Math.floor(num(raw.h, 16384)),
       size: Math.floor(num(raw.size, MAX_VIDEO_BYTES)),
-      cs: CHUNK_BYTES,
+      cs: (Number.isFinite(raw.cs) && raw.cs >= 65536 && raw.cs <= 64 * 1024 * 1024) ? Math.floor(raw.cs) : CHUNK_BYTES,
       parts,
       enc,
       mode: raw.mode === 'compressed' ? 'compressed' : 'original',
@@ -116,8 +116,12 @@
       const ch = Math.max(1, Math.round(h * scale));
       const c = root.document.createElement('canvas');
       c.width = cw; c.height = ch;
-      c.getContext('2d').drawImage(v, 0, 0, cw, ch);
-      return c.toDataURL('image/jpeg', 0.72);
+      const ctx = c.getContext('2d');
+      if (!ctx) { c.width = 0; c.height = 0; return ''; }
+      ctx.drawImage(v, 0, 0, cw, ch);
+      const out = c.toDataURL('image/jpeg', 0.72);
+      c.width = 0; c.height = 0;
+      return out;
     } catch (e) { return ''; }
   }
 
@@ -245,7 +249,12 @@
           const cid = readId(p); if (!cid) return blob;
           const csz = readSize(p + cid.len); if (!csz || csz.unknown) return blob;
           const dataAt = p + cid.len + csz.len;
-          if (cid.id === 0x2AD7B1) { scale = 0; for (let i = 0; i < csz.size; i++) scale = scale * 256 + head[dataAt + i]; }
+          if (dataAt + csz.size > bodyEnd) return blob;
+          if (cid.id === 0x2AD7B1) {
+            if (csz.size > 8) return blob;
+            scale = 0;
+            for (let i = 0; i < csz.size; i++) scale = scale * 256 + head[dataAt + i];
+          }
           if (cid.id === 0x4489) { // a Duration is there: keep it unless it says zero/NaN
             const dv = new DataView(head.buffer, head.byteOffset + dataAt, csz.size);
             const have = csz.size === 8 ? dv.getFloat64(0) : csz.size === 4 ? dv.getFloat32(0) : 0;
@@ -266,7 +275,7 @@
         new DataView(dur.buffer).setFloat64(3, ticks);
         const newSize = size.size + dur.length;
         let sl = size.len;
-        while (newSize >= Math.pow(2, 7 * sl) - 1) sl++;
+        while (newSize >= Math.pow(2, 7 * sl) - 1) { sl++; if (sl > 8) return blob; }
         const header = new Uint8Array(id.len + sl);
         header.set(head.subarray(infoStart, infoStart + id.len), 0);
         let v = newSize;
@@ -303,6 +312,7 @@
       const canvas = doc.createElement('canvas');
       canvas.width = out.w; canvas.height = out.h;
       const ctx = canvas.getContext('2d', { alpha: false });
+      if (!ctx) { canvas.width = 0; canvas.height = 0; reject(userError('This browser can\u2019t compress this video.')); return; }
       const url = root.URL.createObjectURL(file);
       const v = doc.createElement('video');
       v.playsInline = true; v.preload = 'auto'; v.src = url;
@@ -383,6 +393,7 @@
                 try { actx.close(); } catch (e2) {}
                 actx = null; dest = null;
                 v.muted = true;
+                if (typeof root.toast === 'function') root.toast('Browser blocked audio capture — compressing video without sound.');
               } else {
                 const src = actx.createMediaElementSource(v);
                 dest = actx.createMediaStreamDestination();
@@ -822,9 +833,25 @@
     return { total: entry.parts.length, local: mine.length, pending: mine.filter((i) => i.pending).length };
   }
 
+  async function sweepOpfsTemps() {
+    if (!root.navigator || !root.navigator.storage || typeof root.navigator.storage.getDirectory !== 'function') return 0;
+    let removed = 0;
+    try {
+      const dir = await root.navigator.storage.getDirectory();
+      if (typeof dir.entries !== 'function') return 0;
+      for await (const [name] of dir.entries()) {
+        if (/^ks-vid-.*\.tmp$/.test(name)) {
+          await dir.removeEntry(name).catch(() => {});
+          removed++;
+        }
+      }
+    } catch (_) {}
+    return removed;
+  }
+
   root.KSVideo = {
     CHUNK_BYTES, MAX_VIDEO_BYTES, PRESETS, partName, newVideoId, storedBytes, outputSize, VIDEO_ID_RE,
-    sanitize, sanitizeMap, canCompress, probe, estimate, compress, ingest, prepare, open, status, discard, inspect, repair,
+    sanitize, sanitizeMap, canCompress, probe, estimate, compress, ingest, prepare, open, status, discard, inspect, repair, sweepOpfsTemps,
     hold(base) { root.KSMedia.hold(base); }, release(base) { root.KSMedia.release(base); },
     _test: { fixWebmDuration, outputSize, videoBitrate, pickMime },
   };

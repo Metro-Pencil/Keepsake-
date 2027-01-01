@@ -56,6 +56,7 @@
   }
   let lockedEnvelopes = new Map(); // id -> { id, v: 2, enc: 'note', noteId, iv, ct, _syncStamp }
   let viewerBlobUrl = null;
+  let viewerPosterUrl = '';
   let viewerCurrentFile = null;
   let viewerAbortCtrl = null;
   let viewerStreamRevoke = null;
@@ -197,6 +198,14 @@
     }
   }
 
+  async function nativeFsDelete(store, key) {
+    if (!isNative()) return;
+    const fn = typeof root.KSNative.fsDelete === 'function'
+      ? root.KSNative.fsDelete
+      : (typeof root.KSNative.fsDel === 'function' ? root.KSNative.fsDel : null);
+    if (fn) await fn.call(root.KSNative, store, key).catch(() => {});
+  }
+
   async function clearNativeCache() {
     if (!isNative()) return;
     try {
@@ -205,7 +214,7 @@
       } else {
         const allInfo = (await idbRun(INFO_STORE, 'readonly', (tx) => tx.objectStore(INFO_STORE).getAll())) || [];
         for (const it of allInfo) {
-          if (it && it.id) await root.KSNative.fsDelete('files', it.id).catch(() => {});
+          if (it && it.id) await nativeFsDelete('files', it.id);
         }
       }
     } catch (e) {}
@@ -310,7 +319,7 @@
   async function blobCacheDeleteKeys(keys) {
     if (!keys.length) return;
     if (isNative()) {
-      await Promise.all(keys.map((k) => root.KSNative.fsDel('files', k)));
+      await Promise.all(keys.map((k) => nativeFsDelete('files', k)));
     }
     try {
       await idbRun([BLOB_STORE, INFO_STORE], 'readwrite', (tx) => {
@@ -651,13 +660,21 @@
     if (!pending.size) return;
     const B = root.KSB2;
     const done = [];
+    const delOk = async (key) => {
+      try { await B.deleteObject(key); return true; }
+      catch (e) { return !!(e && (e.status === 404 || e.code === 'NoSuchKey')); }
+    };
     for (const id of pending) {
       try {
-        await B.deleteObject(metaKey(id)).catch(() => {});
-        await B.deleteObject(thumbKeyFor(id)).catch(() => {});
-        const parts = await B.listAll(DATA_PREFIX + id + '.').catch(() => []);
-        for (const p of (parts || [])) await B.deleteObject(p.key).catch(() => {});
-        done.push(id);
+        let allOk = true;
+        if (!(await delOk(metaKey(id)))) allOk = false;
+        if (!(await delOk(thumbKeyFor(id)))) allOk = false;
+        let parts = null;
+        try { parts = await B.listAll(DATA_PREFIX + id + '.'); } catch (e) { allOk = false; }
+        for (const p of (parts || [])) {
+          if (!(await delOk(p.key))) allOk = false;
+        }
+        if (allOk) done.push(id);
       } catch (e) {}
     }
     if (done.length) {
@@ -862,11 +879,15 @@
     let folders = 0;
     let bytes = 0;
     const byParent = buildChildrenMap();
+    const visited = new Set();
     const walk = (fid) => {
+      if (visited.has(fid)) return;
+      visited.add(fid);
       const kids = byParent.get(fid);
       if (!kids) return;
       for (const r of kids) {
         if (r.type === 'folder') {
+          if (visited.has(r.id)) continue;
           folders++;
           walk(r.id);
         } else {
@@ -883,11 +904,13 @@
     const out = [];
     const start = itemsById.get(id);
     if (!start) return out;
+    const visited = new Set([start.id]);
     out.push(start);
     if (start.type === 'folder') {
       const walk = (fid) => {
         for (const r of itemsById.values()) {
-          if (r.parentId !== fid) continue;
+          if (r.parentId !== fid || visited.has(r.id)) continue;
+          visited.add(r.id);
           out.push(r);
           if (r.type === 'folder') walk(r.id);
         }
@@ -906,29 +929,37 @@
         cacheKeys.push('file:' + r.id, 'thumb:' + r.id);
       }
     }
+    const failedRemoteIds = [];
     if (b2Ready() && root.navigator.onLine) {
       const B = root.KSB2;
+      const delOk = async (key) => {
+        try { await B.deleteObject(key); return true; }
+        catch (e) { return !!(e && (e.status === 404 || e.code === 'NoSuchKey')); }
+      };
       for (const r of tree) {
+        let allOk = true;
         if (r.type === 'file') {
           if (Array.isArray(r.parts)) {
             for (const p of r.parts) {
-              await B.deleteObject(p.key).catch(() => {});
+              if (!(await delOk(p.key))) allOk = false;
             }
           }
           if (r.preview && Array.isArray(r.preview.parts)) {
             for (const pp of r.preview.parts) {
-              if (pp && pp.key) await B.deleteObject(pp.key).catch(() => {});
+              if (pp && pp.key && !(await delOk(pp.key))) allOk = false;
             }
           }
-          if (r.thumbKey) await B.deleteObject(r.thumbKey).catch(() => {});
+          if (r.thumbKey && !(await delOk(r.thumbKey))) allOk = false;
         }
-        await B.deleteObject(metaKey(r.id)).catch(() => {});
+        if (!(await delOk(metaKey(r.id)))) allOk = false;
+        if (!allOk) failedRemoteIds.push(r.id);
       }
     }
     const ids = tree.map((r) => r.id);
-    if (!b2Ready() || !root.navigator.onLine) {
+    if (!b2Ready() || !root.navigator.onLine || failedRemoteIds.length) {
       const pending = getPendingDeletes();
-      for (const rid of ids) pending.add(rid);
+      const toQueue = (!b2Ready() || !root.navigator.onLine) ? ids : failedRemoteIds;
+      for (const rid of toQueue) pending.add(rid);
       savePendingDeletes(pending);
     }
     await metaDeleteMany(ids);
@@ -1020,7 +1051,16 @@
       throw new Error(file.name + ' is larger than 2 GB.');
     }
     const B = root.KSB2;
-    const ctx = await getCryptoContext(noteId, isNoteLockedNow() && !!noteId);
+    let noteLocked = isNoteLockedNow() && !!noteId;
+    if (noteId && typeof o.locked === 'boolean') {
+      noteLocked = o.locked;
+    } else if (noteId && typeof root.getCachedMeta === 'function') {
+      try {
+        const cm = await root.getCachedMeta(noteId);
+        if (cm && cm.meta && cm.meta.lockType) noteLocked = cm.meta.lockType !== 'none';
+      } catch (_) {}
+    }
+    const ctx = await getCryptoContext(noteId, noteLocked);
     const id = newId();
     const mime = guessMime(file.name, file.type);
     const kind = kindOf(mime, file.name);
@@ -1126,6 +1166,7 @@
         ...(thumbKey ? { thumbKey, thumbIv } : {}),
         createdAt: now,
         updatedAt: now,
+        lastModified: Number.isFinite(file.lastModified) ? file.lastModified : now,
         _encMode: ctx.mode,
       };
       await saveMetaToB2(rec);
@@ -1627,6 +1668,10 @@
       try { URL.revokeObjectURL(viewerBlobUrl); } catch (e) {}
       viewerBlobUrl = null;
     }
+    if (viewerPosterUrl) {
+      try { URL.revokeObjectURL(viewerPosterUrl); } catch (e) {}
+      viewerPosterUrl = '';
+    }
   }
 
   function stopViewerMediaElements(body) {
@@ -1794,14 +1839,20 @@
           else vEl.addEventListener('loadeddata', grabThumb, { once: true });
         }
         if (!posterUrl) return;
-        const revP = () => { try { URL.revokeObjectURL(posterUrl); } catch (_) {} posterUrl = ''; };
+        const revP = () => {
+          try { URL.revokeObjectURL(posterUrl); } catch (_) {}
+          if (viewerPosterUrl === posterUrl) viewerPosterUrl = '';
+          posterUrl = '';
+        };
         vEl.addEventListener('loadeddata', revP, { once: true });
         vEl.addEventListener('error', revP, { once: true });
       };
       if (rec.thumbKey) {
         downloadThumbBlob(rec).then((thBlob) => {
           if (!thBlob || !viewerCurrentFile || viewerCurrentFile.id !== rec.id) return;
+          if (viewerPosterUrl) { try { URL.revokeObjectURL(viewerPosterUrl); } catch (_) {} }
           posterUrl = URL.createObjectURL(thBlob);
+          viewerPosterUrl = posterUrl;
           const vidEl = body.querySelector('video.fv-video');
           if (vidEl && !vidEl.poster) {
             vidEl.poster = posterUrl;
@@ -1929,10 +1980,12 @@
     if (kind === 'audio') {
       body.innerHTML = '<div class="fv-loading">Loading audio…</div>';
       try {
-        let blob = await downloadFileBlob(rec);
+        let blob = await downloadFileBlob(rec, { signal: viewerAbortCtrl ? viewerAbortCtrl.signal : undefined });
+        if (!viewerCurrentFile || viewerCurrentFile.id !== rec.id) return;
         if (/\.(amr|awb)$/i.test(rec.name) && root.KSAmr && typeof root.KSAmr.convertAmrToMp3 === 'function') {
           try {
             const bytes = new Uint8Array(await blob.arrayBuffer());
+            if (!viewerCurrentFile || viewerCurrentFile.id !== rec.id) return;
             const converted = await root.KSAmr.convertAmrToMp3(bytes, {});
             if (converted && converted.blob) blob = converted.blob;
           } catch (e) {}
@@ -2022,7 +2075,10 @@
     if (!rootRec) return sections;
 
     const byParent = buildChildrenMap();
+    const visited = new Set();
     const walk = (fid, relParts, isRoot) => {
+      if (visited.has(fid)) return;
+      visited.add(fid);
       const directMedia = [];
       let imageCount = 0;
       let videoCount = 0;
@@ -2611,6 +2667,27 @@
         if (r && r.noteId === noteId && !r.parentId) roots.push(r.id);
       }
       for (const id of roots) await deleteTree(id).catch(() => {});
+      const lockedIds = [];
+      for (const [id, env] of lockedEnvelopes.entries()) {
+        if (env && env.noteId === noteId) lockedIds.push(id);
+      }
+      if (lockedIds.length) {
+        for (const id of lockedIds) lockedEnvelopes.delete(id);
+        await metaDeleteMany(lockedIds).catch(() => {});
+        if (b2Ready() && root.navigator.onLine) {
+          const B = root.KSB2;
+          for (const id of lockedIds) {
+            await B.deleteObject(metaKey(id)).catch(() => {});
+            await B.deleteObject(thumbKeyFor(id)).catch(() => {});
+            const parts = await B.listAll(DATA_PREFIX + id + '.').catch(() => []);
+            for (const p of (parts || [])) await B.deleteObject(p.key).catch(() => {});
+          }
+        } else {
+          const pending = getPendingDeletes();
+          for (const id of lockedIds) pending.add(id);
+          savePendingDeletes(pending);
+        }
+      }
     },
     clearCache,
     clearNativeCache,

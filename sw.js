@@ -5,7 +5,7 @@
 // in Settings for a manual way out of that if a deploy forgets to.
 try { importScripts('./version.js'); } catch (e) {}
 const CACHE_PREFIX = 'keepsake-shell-';
-const SW_BUILD_TAG = 'v70-20270102002913';
+const SW_BUILD_TAG = 'v71-20270102005500';
 const CACHE_NAME = CACHE_PREFIX + (self.KEEPSAKE_VERSION ? self.KEEPSAKE_VERSION + '-' : '') + SW_BUILD_TAG;
 const DECODER_CACHE_PREFIX = 'keepsake-audio-codecs-';
 const DECODER_CACHE = DECODER_CACHE_PREFIX + 'v2';
@@ -164,12 +164,17 @@ async function handleStreamFetch(event, streamId) {
         },
       });
     } catch (e) {
-      if (e && e.name === 'AbortError') return new Response(null, { status: 499 });
+      if (e && e.name === 'AbortError') return Response.error();
       return new Response('Stream read error', { status: 502 });
     }
   }
   // Full GET without Range header: stream progressively via backpressured ReadableStream
   let cursor = 0;
+  const streamAc = typeof AbortController === 'function' ? new AbortController() : null;
+  if (streamAc && event.request.signal) {
+    if (event.request.signal.aborted) streamAc.abort();
+    else event.request.signal.addEventListener('abort', () => streamAc.abort(), { once: true });
+  }
   const readable = new ReadableStream({
     async pull(controller) {
       if (cursor >= total) {
@@ -179,13 +184,16 @@ async function handleStreamFetch(event, streamId) {
       const start = cursor;
       const end = Math.min(total - 1, start + STREAM_WINDOW - 1);
       try {
-        const buf = await requestStreamRange(st, start, end, event.request.signal);
+        const buf = await requestStreamRange(st, start, end, streamAc ? streamAc.signal : event.request.signal);
         cursor = end + 1;
         controller.enqueue(new Uint8Array(buf));
         if (cursor >= total) controller.close();
       } catch (e) {
         controller.error(e);
       }
+    },
+    cancel() {
+      if (streamAc && !streamAc.signal.aborted) streamAc.abort();
     },
   });
   return new Response(readable, {

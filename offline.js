@@ -99,6 +99,7 @@
   }
   const dbGet = async (store, key) => (await dbReq(store, 'readonly', (s) => s.get(key))) || null;
   const dbAll = async (store) => (await dbReq(store, 'readonly', (s) => s.getAll())) || [];
+  const dbAllKeys = async (store) => (await dbReq(store, 'readonly', (s) => s.getAllKeys())) || [];
   const dbPut = (store, v) => dbReq(store, 'readwrite', (s) => s.put(v));
   const dbDel = (store, key) => dbReq(store, 'readwrite', (s) => s.delete(key));
   const dbClear = (store) => dbReq(store, 'readwrite', (s) => s.clear());
@@ -112,7 +113,7 @@
   let running = null;
   let stopFlag = false;
   let runAbort = null;
-  const isQuotaError = (e) => !!(e && (e.name === 'QuotaExceededError' || e.code === 22));
+  const isQuotaError = (e) => !!(e && (e.name === 'QuotaExceededError' || e.name === 'NS_ERROR_DOM_QUOTA_REACHED' || e.code === 22 || e.code === 1014));
   const emit = () => { try { root.dispatchEvent(new root.CustomEvent('ks-offline')); } catch (e) { /* UI only */ } };
   const go = () => !stopFlag;
   function stage(k, state, extra) { Object.assign(status.stages[k], { state }, extra || {}); emit(); }
@@ -243,7 +244,7 @@
       if (root.hasPendingChange && await root.hasPendingChange(activeMeta.id)) return problems;
       if (!allowed(activeMeta)) return problems;
       const latestCached = await root.getCachedMeta(activeMeta.id);
-      if (!(latestCached && latestCached.hasContent && latestCached.contentUpdatedAt >= activeMeta.updatedAt)) {
+      if (!(latestCached && latestCached.hasContent && latestCached.contentUpdatedAt === activeMeta.updatedAt)) {
         await root.cacheNote(activeMeta, content);
         const chk = await root.getCachedMeta(activeMeta.id);
         if (!chk || !chk.hasContent) problems++;
@@ -331,13 +332,30 @@
           status.problems++; status.stages.plan.done++; continue;
         }
         const kinds = await kindsFor(meta, items.map((i) => i.name));
+        const expectedShas = new Map();
+        if (meta && meta.lockType === 'none' && typeof root.getCachedContent === 'function') {
+          try {
+            const plain = await root.getCachedContent(meta.id);
+            if (plain && plain.videos && typeof plain.videos === 'object') {
+              for (const vid of Object.values(plain.videos)) {
+                if (!vid || !vid.base || !Array.isArray(vid.parts)) continue;
+                for (let pi = 0; pi < vid.parts.length; pi++) {
+                  const pt = vid.parts[pi];
+                  if (pt && pt.sha && root.KSVideo && typeof root.KSVideo.partName === 'function') {
+                    expectedShas.set(root.KSVideo.partName(vid.base, pi), pt.sha);
+                  }
+                }
+              }
+            }
+          } catch (_) {}
+        }
         const listedNames = new Set(items.map((i) => i.name));
         for (const it of items) {
           let k = kinds.get(it.name);
           if (k === 'orphan') continue;
           if (k === 'mixed') { if (!picked.image && !picked.audio) continue; k = firstWanted; }   // cannot be told apart: saved with Images, or Audio if only Audio is ticked
           if (!picked[k]) continue;
-          work[k].push({ noteId: meta.id, title: meta.title || '', name: it.name, size: it.size, mixed: kinds.get(it.name) === 'mixed' });
+          work[k].push({ noteId: meta.id, title: meta.title || '', name: it.name, size: it.size, sha: expectedShas.get(it.name) || '', mixed: kinds.get(it.name) === 'mixed' });
         }
         // Files kept here that Backblaze no longer has (deleted elsewhere) are tidied away.
         for (const h of infoByNote.get(meta.id) || []) { const isLiveLocalThumb = (h.kind === 'thumb' || /\.th$/.test(h.name)) && listedNames.has(h.name.replace(/\.th$/, '')); if (!listedNames.has(h.name) && !h.pending && !isLiveLocalThumb) await S.cacheDelete([h]).catch(() => {}); }
@@ -359,7 +377,7 @@
         if (wMeta && !allowed(wMeta)) { st.done++; emit(); continue; }
         status.current = (w.title || 'Untitled note'); emit();
         const have = await S.infoGet(w.noteId, w.name).catch(() => null);
-        if (have && have.size === w.size) {
+        if (have && have.size === w.size && (!w.sha || have.sha === w.sha)) {
           if (!have.pinned) await S.pin(w.noteId, w.name);
         } else {
           status.partial = 0;
@@ -395,9 +413,18 @@
       try {
         status.current = 'Attached files'; emit();
         await root.KSFiles.prefetchForOffline({ shouldStop: () => !go(), signal });
-      } catch (e) { /* best-effort offline file prefetch */ }
+      } catch (e) {
+        if (isQuotaError(e)) { halt('error', 'Device storage is full — free space or untick Videos.'); return; }
+        if (!go() || (e && (e.name === 'AbortError' || e.isAbortError))) { halt('stopped'); return; }
+        if ((e && e.isNetworkError) || !root.navigator.onLine) { halt('offline', 'The connection dropped while downloading attached files.'); return; }
+        status.problems++;
+      }
     }
-    for (const p of await dbAll('partial')) if (!notes.some((n) => n.id === p.id.split('/')[0])) await dbDel('partial', p.id);
+    const noteIds = new Set(notes.map((n) => n.id));
+    for (const key of await dbAllKeys('partial')) {
+      const kStr = String(key || '');
+      if (!noteIds.has(kStr.split('/')[0])) await dbDel('partial', key);
+    }
     patch({ completedAt: Date.now(), problems: status.problems, kinds: picked });
     status.phase = 'done'; status.current = ''; status.partial = 0;
     emit();
@@ -505,6 +532,7 @@
       await root.KSFiles.clearCache({ includeMeta: true, includeNative: true }).catch(() => {});
     }
     await dbClear('notes'); await dbClear('partial');
+    if (root.KSVideo && typeof root.KSVideo.sweepOpfsTemps === 'function') await root.KSVideo.sweepOpfsTemps().catch(() => {});
     if (root.clearCachedNoteContents) await root.clearCachedNoteContents();
     lsSet(LS_KEY, '{}');
     Object.assign(status, { phase: 'idle', reason: '', stages: blankStages(), current: '', partial: 0, problems: 0, error: '' });

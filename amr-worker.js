@@ -98,7 +98,7 @@ async function encodeInt16ToMp3(leftI16, rightI16, sampleRate, kbps, onProgress)
   const encoder = new Mp3Encoder(channels, sampleRate, kbps);
   const blockSize = 1152 * 16; // 18,432 samples per step
   const chunks = [];
-  const total = leftI16.length;
+  const total = rightI16 ? Math.min(leftI16.length, rightI16.length) : leftI16.length;
   let lastPct = -1;
 
   for (let i = 0; i < total; i += blockSize) {

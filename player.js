@@ -88,6 +88,7 @@
         return;
       }
       const r = stage.getBoundingClientRect();
+      if (!(r.width > 0)) return;
       const x = (e.clientX - r.left) / r.width;
       const side = x < 0.34 ? -1 : x > 0.66 ? 1 : 0;
       const now = Date.now();
@@ -117,7 +118,7 @@
 
     // Scrubber
     const bar = $('vp-scrub');
-    const fracAt = (e) => { const r = bar.getBoundingClientRect(); return Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)); };
+    const fracAt = (e) => { const r = bar.getBoundingClientRect(); return r.width > 0 ? Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) : 0; };
     bar.addEventListener('pointerdown', (e) => {
       if (!S || S.loading || duration() <= 0) return;
       S.dragging = true; bar.setPointerCapture(e.pointerId); bar.classList.add('is-drag');
@@ -273,7 +274,7 @@
     if (d.fullscreenElement || d.webkitFullscreenElement) { const ex = (d.exitFullscreen || d.webkitExitFullscreen).call(d); if (ex && ex.catch) ex.catch(() => {}); return; }
     const req = el.requestFullscreen || el.webkitRequestFullscreen;
     if (req) { const p = req.call(el); if (p && p.catch) p.catch(() => {}); }
-    else if (v.webkitEnterFullscreen) v.webkitEnterFullscreen(); // iPhone: only the video itself can go full screen
+    else if (v.webkitEnterFullscreen && v.readyState >= 1) { try { v.webkitEnterFullscreen(); } catch (e) {} } // iPhone: only the video itself can go full screen
   }
 
   function togglePip() {
@@ -313,7 +314,7 @@
       tgt.closest('input, textarea, select, [contenteditable="true"]') ||
       (tgt.closest('.overlay, .ks-ov, [role="dialog"]') && !el.contains(tgt))
     )) return;
-    const modalAbove = root.document.querySelector('#ks-ov-lock:not(.hidden), #overlay-confirm:not(.hidden), #overlay-pass:not(.hidden), #overlay-settings:not(.hidden), #ks-ov-dev:not(.hidden)');
+    const modalAbove = root.document.querySelector('.overlay:not(.hidden):not(#overlay-video), #ks-ov-lock:not(.hidden), #ks-ov-dev:not(.hidden)');
     if (modalAbove) return;
     if (e.key === 'Escape') {
       e.preventDefault(); e.stopPropagation();
@@ -346,7 +347,7 @@
   function showError() {
     if (!S) return;
     S.failed = true;
-    $('vp-err-download').hidden = !(S && S.src && S.src.blob);
+    $('vp-err-download').hidden = !(S && ((S.src && S.src.blob) || typeof S.onDownload === 'function'));
     el.classList.add('has-error');
     el.classList.remove('is-buffering');
   }
@@ -430,6 +431,8 @@
     try { v.pause(); } catch (e) { /* closing anyway */ }
     v.removeAttribute('src');
     try { v.load(); } catch (e) { /* closing anyway */ }
+    const posterEl = $('vp-poster');
+    if (posterEl) { posterEl.removeAttribute('src'); posterEl.hidden = true; }
     if (src && typeof src.revoke === 'function') src.revoke();
     const d = root.document;
     if (d.fullscreenElement || d.webkitFullscreenElement) { try { const ex = (d.exitFullscreen || d.webkitExitFullscreen).call(d); if (ex && ex.catch) ex.catch(() => {}); } catch (e) { /* ignore */ } }

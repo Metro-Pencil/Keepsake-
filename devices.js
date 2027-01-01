@@ -95,6 +95,7 @@
         res(conn);
       };
       r.onerror = () => { dbp = null; rej(r.error); };
+      r.onblocked = () => { dbp = null; rej(new Error('Device storage is blocked by another open tab.')); };
     }));
     const run = async (mode, fn) => {
       const exec = (d) => new Promise((res, rej) => {
@@ -351,7 +352,7 @@
           old = parsed;
         } else {
           // Quarantine corrupted log under a separate backup key instead of permanently wedging monthly logging.
-          try { await bucket().putBytes(key.replace(/\.json$/, '.corrupt-' + now() + '.json'), bytes, 'application/octet-stream'); } catch (_) {}
+          try { const corruptSha = await bucket().sha256Hex(bytes); await bucket().putBytes(key.replace(/\.json$/, '.corrupt-' + now() + '.json'), bytes, corruptSha); } catch (_) {}
           old = [{ t: now(), r: 'recovered', d: 'Recovered from corrupted monthly log' }];
         }
       }
@@ -511,6 +512,9 @@
       } catch (e) {
         skippedInboxes.push(k);
       }
+    }
+    if (skippedInboxes.length > 0) {
+      throw new Error('Could not re-sign ' + skippedInboxes.length + ' device ' + (skippedInboxes.length === 1 ? 'inbox' : 'inboxes') + '. Master key rotation aborted to prevent dropping active device policies or blocks. Check your connection and try again.');
     }
     const fresh = { ...master, v: 2, pub: pair.pub, wrapped, gen: (master.gen || 1) + 1, rotatedAt: now(), changedAt: next ? now() : master.changedAt };
     await writeJson(K.master, fresh);                                // 2. the new key takes over
@@ -949,36 +953,51 @@
     return { master, key, me };
   }
 
+  const inboxQueues = new Map();
+  function withInboxLock(targetId, fn) {
+    const prev = inboxQueues.get(targetId) || Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    const tracked = next.finally(() => {
+      if (inboxQueues.get(targetId) === tracked) inboxQueues.delete(targetId);
+    });
+    inboxQueues.set(targetId, tracked);
+    return next;
+  }
+
   async function command(targetId, action, opts) {
     if (!ID_RE.test(targetId)) throw new Error('Bad device id');
-    const { key, me, master } = await needMaster();
-    if (targetId === me.id && action !== 'allow') throw new Error('Pick another device, not the one you are holding.');
-    const inbox = (await readInboxStrict(targetId)) || {};
-    const prevAt = inbox.cmd && Number.isFinite(inbox.cmd.at) ? inbox.cmd.at : 0;
-    const baseNow = (bucket().clock && bucket().clock.now) ? bucket().clock.now() : now();
-    const at = Math.max(baseNow, (prevAt || 0) + 1);
-    const cmd = { v: 2, id: targetId, action, wipe: !!(opts && opts.wipe) && action !== 'allow', at, by: me.id, byName: me.name, note: ((opts && opts.note) || '').slice(0, 200) };
-    cmd.sig = await sign(key, cmdText(cmd));
-    inbox.cmd = cmd;
-    await saveInbox(targetId, inbox);
-    return cmd;
+    return withInboxLock(targetId, async () => {
+      const { key, me } = await needMaster();
+      if (targetId === me.id && action !== 'allow') throw new Error('Pick another device, not the one you are holding.');
+      const inbox = (await readInboxStrict(targetId)) || {};
+      const prevAt = inbox.cmd && Number.isFinite(inbox.cmd.at) ? inbox.cmd.at : 0;
+      const baseNow = (bucket().clock && bucket().clock.now) ? bucket().clock.now() : now();
+      const at = Math.max(baseNow, (prevAt || 0) + 1);
+      const cmd = { v: 2, id: targetId, action, wipe: !!(opts && opts.wipe) && action !== 'allow', at, by: me.id, byName: me.name, note: ((opts && opts.note) || '').slice(0, 200) };
+      cmd.sig = await sign(key, cmdText(cmd));
+      inbox.cmd = cmd;
+      await saveInbox(targetId, inbox);
+      return cmd;
+    });
   }
 
   // What a device may open: normal notes, locked notes, either, both or neither. Signed with the master key; the device
   // checks the signature and obeys it the next time it opens the app or checks in (about two minutes if it is open).
   async function setAccess(targetId, want) {
     if (!ID_RE.test(targetId)) throw new Error('Bad device id');
-    const { key, me, master } = await needMaster();
-    if (targetId === me.id) throw new Error('This device is a master, so it always opens everything.');
-    const inbox = (await readInboxStrict(targetId)) || {};
-    const prevAt = inbox.policy && Number.isFinite(inbox.policy.at) ? inbox.policy.at : 0;
-    const baseNow = (bucket().clock && bucket().clock.now) ? bucket().clock.now() : now();
-    const at = Math.max(baseNow, (prevAt || 0) + 1);
-    const policy = { v: 1, id: targetId, notes: !!(want && want.notes), locked: !!(want && want.locked), at, by: me.id, byName: me.name };
-    policy.sig = await sign(key, policyText(policy));
-    inbox.policy = policy;
-    await saveInbox(targetId, inbox);
-    return policy;
+    return withInboxLock(targetId, async () => {
+      const { key, me } = await needMaster();
+      if (targetId === me.id) throw new Error('This device is a master, so it always opens everything.');
+      const inbox = (await readInboxStrict(targetId)) || {};
+      const prevAt = inbox.policy && Number.isFinite(inbox.policy.at) ? inbox.policy.at : 0;
+      const baseNow = (bucket().clock && bucket().clock.now) ? bucket().clock.now() : now();
+      const at = Math.max(baseNow, (prevAt || 0) + 1);
+      const policy = { v: 1, id: targetId, notes: !!(want && want.notes), locked: !!(want && want.locked), at, by: me.id, byName: me.name };
+      policy.sig = await sign(key, policyText(policy));
+      inbox.policy = policy;
+      await saveInbox(targetId, inbox);
+      return policy;
+    });
   }
 
   async function forget(targetId) {
@@ -1325,7 +1344,7 @@
         const st = STATUS[d.status];
         const mine = me && d.id === me.id;
         const opens = d.isMaster ? chip('master', '\u2605', 'Opens everything') : accChip('Notes', d.access.notes) + ' ' + accChip('Locked notes', d.access.locked);
-        return '<li><button type="button" class="dev-row" data-id="' + d.id + '"><span class="dev-row-main"><b>' + esc(d.rec.name || shortId(d.id)) + '</b> ' +
+        return '<li><button type="button" class="dev-row" data-id="' + esc(d.id) + '"><span class="dev-row-main"><b>' + esc(d.rec.name || shortId(d.id)) + '</b> ' +
           (mine ? chip('self', '\u2022', 'This device') + ' ' : '') + (d.isMaster ? chip('master', '\u2605', 'Master login') + ' ' : '') + chip(d.status, st[0], st[1]) +
           (d.claimsMaster ? ' ' + chip('wait', '\u2026', 'Old master login') : '') + (d.forged ? ' ' + chip('blocked', '!', 'Unsigned command ignored') : '') +
           '</span><span class="dev-row-main">' + opens + (d.accessConfirmed ? '' : ' ' + chip('wait', '\u2026', 'Access change not confirmed yet')) + '</span>' +

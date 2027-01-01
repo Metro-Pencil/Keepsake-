@@ -247,7 +247,7 @@
       try {
         await write(value);
       } catch (e) {
-        if (e && e.name === 'QuotaExceededError') {
+        if (e && (e.name === 'QuotaExceededError' || e.name === 'NS_ERROR_DOM_QUOTA_REACHED' || e.code === 22 || e.code === 1014)) {
           const dropped = await evictForSpace(size).catch(() => 0);
           if (dropped > 0) {
             await write(value);
@@ -499,24 +499,29 @@
 
   // Builds a compact low-quality JPEG thumbnail (~8-25 KB, max 360px) from raw image bytes.
   async function makeThumbBytes(plainBytes, type) {
+    let bitmap = null;
+    let canvas = null;
     try {
       if (typeof root.createImageBitmap !== 'function' || !root.document) return null;
       const blob = new root.Blob([plainBytes], { type: type || 'image/jpeg' });
-      const bitmap = await root.createImageBitmap(blob);
+      bitmap = await root.createImageBitmap(blob);
       const scale = Math.min(1, 360 / Math.max(bitmap.width, bitmap.height));
-      const canvas = root.document.createElement('canvas');
+      canvas = root.document.createElement('canvas');
       canvas.width = Math.max(1, Math.round(bitmap.width * scale));
       canvas.height = Math.max(1, Math.round(bitmap.height * scale));
       const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-      if (bitmap.close) bitmap.close();
       const small = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.62));
       if (!small) return null;
       return new Uint8Array(await blobBytes(small));
     } catch (e) {
       return null;
+    } finally {
+      if (bitmap && typeof bitmap.close === 'function') { try { bitmap.close(); } catch (_) {} }
+      if (canvas) { canvas.width = 0; canvas.height = 0; }
     }
   }
 
@@ -1160,12 +1165,14 @@
       if (firstErr) throw firstErr;
       if (yielded) return { uploaded: uploadedCount, yielded: true };
     }
+    let videoUploaded = 0;
     if (todoParts.length) {
       const vr = await sendVideoParts(noteId, todoParts, o);
-      if (vr && vr.yielded) return { uploaded: uploadedCount + (vr.uploaded || 0), yielded: true };
+      videoUploaded = (vr && vr.uploaded) || 0;
+      if (vr && vr.yielded) return { uploaded: uploadedCount + videoUploaded, yielded: true };
     }
     if (todo.length || todoParts.length) scheduleEvict();
-    return { uploaded: uploadedCount + todoParts.length, yielded: false };
+    return { uploaded: uploadedCount + videoUploaded, yielded: false };
   }
 
   // Sends video parts one at a time. A part is only counted as done once a listing of the bucket shows it there at
@@ -1228,6 +1235,7 @@
           if (o.shouldYield && o.shouldYield()) { yielded = true; return; }
         }
       }));
+      if (verifyInFlight) await verifyInFlight.catch(() => {});
       if (firstErr) throw firstErr;
       if (yielded) { await check(); return { uploaded: sent, yielded: true }; }
       await check();
@@ -1236,6 +1244,7 @@
     if (queue.length) {
       throw uploadError('Backblaze didn\u2019t keep ' + queue.length + ' part' + (queue.length === 1 ? '' : 's') + ' of a video even after sending ' + (queue.length === 1 ? 'it' : 'them') + ' again. Try again in a moment.', { verifyFailed: true });
     }
+    return { uploaded: sent, yielded: false };
   }
 
   // After a note is saved or queued: forget local copies it no longer refers to.

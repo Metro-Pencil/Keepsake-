@@ -100,7 +100,7 @@
                   const defaultSize = readU32(bytes, s6 + 4);
                   const count = readU32(bytes, s6 + 8);
                   if (defaultSize > 0) {
-                    const safeCount = Math.min(count, Math.ceil((bytes.length - s6) / Math.max(1, defaultSize)), 10_000_000);
+                    const safeCount = Math.min(count, Math.ceil(bytes.length / Math.max(1, defaultSize)), 10_000_000);
                     sampleSizes = new Uint32Array(safeCount);
                     sampleSizes.fill(defaultSize);
                   } else {
@@ -153,16 +153,19 @@
         let writePos = magic.length;
         let sampleIdx = 0;
         let stscIdx = 0;
-        for (let chunkIdx = 0; chunkIdx < chunkOffsets.length && sampleIdx < sampleSizes.length; chunkIdx++) {
+        let oob = false;
+        for (let chunkIdx = 0; chunkIdx < chunkOffsets.length && sampleIdx < sampleSizes.length && !oob; chunkIdx++) {
           const chunkNum = chunkIdx + 1;
           while (stscIdx + 1 < stscEntries.length && stscEntries[stscIdx + 1].firstChunk <= chunkNum) {
             stscIdx++;
           }
-          const spc = stscEntries[stscIdx] ? stscEntries[stscIdx].samplesPerChunk : 0;
+          const stscEnt = stscEntries[stscIdx];
+          if (!stscEnt || stscEnt.firstChunk > chunkNum) continue;
+          const spc = stscEnt.samplesPerChunk;
           let readPos = chunkOffsets[chunkIdx];
           for (let s = 0; s < spc && sampleIdx < sampleSizes.length; s++, sampleIdx++) {
             const sz = sampleSizes[sampleIdx];
-            if (readPos + sz > bytes.length || writePos + sz > out.length) break;
+            if (readPos + sz > bytes.length || writePos + sz > out.length) { oob = true; break; }
             out.set(bytes.subarray(readPos, readPos + sz), writePos);
             readPos += sz;
             writePos += sz;
@@ -300,8 +303,8 @@
       const timer = setTimeout(() => {
         if (!pending.has(id)) return;
         pending.delete(id);
-        if (w._fail) w._fail('Audio conversion timed out');
-        else reject(new Error('Audio conversion timed out'));
+        reject(new Error('Audio conversion timed out'));
+        if (pending.size === 0 && w._fail) w._fail('Audio conversion timed out');
       }, timeoutMs);
       pending.set(id, { resolve, reject, onProgress, timer });
       try {
@@ -345,7 +348,7 @@
       const targetRate = nearestMp3Rate(sampleRate);
       const OAC = root.OfflineAudioContext || root.webkitOfflineAudioContext;
       if (OAC) {
-        const offline = new OAC(numChannels, Math.ceil(audioBuf.duration * targetRate), targetRate);
+        const offline = new OAC(numChannels, Math.max(1, Math.ceil(audioBuf.duration * targetRate)), targetRate);
         const src = offline.createBufferSource();
         src.buffer = audioBuf;
         src.connect(offline.destination);
@@ -387,8 +390,8 @@
       const timer = setTimeout(() => {
         if (!pending.has(id)) return;
         pending.delete(id);
-        if (w._fail) w._fail('Audio conversion timed out');
-        else reject(new Error('Audio conversion timed out'));
+        reject(new Error('Audio conversion timed out'));
+        if (pending.size === 0 && w._fail) w._fail('Audio conversion timed out');
       }, timeoutMs);
       pending.set(id, { resolve, reject, onProgress, timer });
       try {

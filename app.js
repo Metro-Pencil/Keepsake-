@@ -83,7 +83,13 @@ async function decryptNote(passphrase, record) {
     err.isDecryptError = true;
     throw err;
   }
-  return JSON.parse(new TextDecoder().decode(plaintext));
+  try {
+    return JSON.parse(new TextDecoder().decode(plaintext));
+  } catch (e) {
+    const err = new Error('This note’s decrypted content is corrupted and could not be parsed.');
+    err.isCorruptNote = true;
+    throw err;
+  }
 }
 
 /* ---------------------------------------------------------------------
@@ -565,7 +571,9 @@ function migrateToV3(tx) {
   // records. Move the heavy part out, once, and leave a light record behind.
   const cache = tx.objectStore(NOTE_CACHE_STORE);
   const content = tx.objectStore(NOTE_CONTENT_STORE);
-  cache.openCursor().onsuccess = (e) => {
+  const cacheCur = cache.openCursor();
+  cacheCur.onerror = () => { try { tx.abort(); } catch (_) {} };
+  cacheCur.onsuccess = (e) => {
     const cur = e.target.result;
     if (!cur) return;
     const v = cur.value || {};
@@ -581,7 +589,9 @@ function migrateToV3(tx) {
   };
   const outbox = tx.objectStore(OUTBOX_STORE);
   const payloads = tx.objectStore(OUTBOX_PAYLOAD_STORE);
-  outbox.openCursor().onsuccess = (e) => {
+  const outboxCur = outbox.openCursor();
+  outboxCur.onerror = () => { try { tx.abort(); } catch (_) {} };
+  outboxCur.onsuccess = (e) => {
     const cur = e.target.result;
     if (!cur) return;
     const v = cur.value || {};
@@ -1157,6 +1167,8 @@ const FOCUSABLE_SEL = 'a[href], button:not([disabled]):not([tabindex="-1"]), inp
 function updateBackgroundInert() {
   const hasModal = dialogStack.length > 0;
   document.body.classList.toggle('modal-open', hasModal);
+  const updPop = document.getElementById('update-popup');
+  if (updPop) updPop.classList.toggle('is-in-modal', hasModal);
   const topEl = document.querySelector('header.top');
   const mainEl = document.querySelector('main');
   if (topEl) topEl.inert = hasModal;
@@ -1236,7 +1248,7 @@ function hide(id) {
   updateBackgroundInert();
   if (id === 'overlay-record') recorderTeardown();
   if (id === 'overlay-clip') pauseClipPreview();
-  if (id === 'overlay-dupes') dupesScanToken++;
+  if (id === 'overlay-dupes') { dupesScanToken++; clearDupesBlobUrls(); }
   if (id === 'overlay-unlock') openSeq++;
   if (id === 'overlay-confirm' && confirmCancelHandler) {
     const onCancel = confirmCancelHandler;
@@ -2913,7 +2925,7 @@ function prioritizePhotoThumb(photoId) {
     thumbQueue.unshift(item);
     pumpThumbs();
   } else if (idx < 0 && !thumbUrls.has(mediaSig(src))) {
-    const img = document.querySelector(`#editor-body .photo-tile[data-id="${photoId}"] img`);
+    const img = document.querySelector(`#editor-body .photo-tile[data-id="${CSS.escape(photoId)}"] img`);
     if (img) {
       thumbQueue.unshift({ img, src, noteId: editingNoteId });
       pumpThumbs();
@@ -4514,18 +4526,19 @@ function draftContentKey(c) {
 
 async function maybeOfferDraftRestore(noteId, serverContent) {
   const draft = await loadLocalDraft(noteId);
-  if (!draft) return;
+  if (!draft || !editorShowing(noteId)) return;
   if (draft.sessionId && draft.sessionId === CURRENT_SESSION_ID) return;
   const st = syncStateByNote.get(noteId);
   if ((st && (st.inFlight || st.queued)) || SyncJobs.has(noteId)) return;
   const cachedMeta = await getCachedMeta(noteId);
+  if (!editorShowing(noteId)) return;
   if (cachedMeta && Number.isFinite(cachedMeta.lastLocalSaveAt) && Number.isFinite(draft.savedAt) && draft.savedAt <= cachedMeta.lastLocalSaveAt) {
-    clearLocalDraft(noteId);
+    await clearLocalDraft(noteId);
     return;
   }
   const draftKey = draftContentKey(draft);
   const serverKey = draftContentKey(serverContent);
-  if (draftKey === serverKey) { clearLocalDraft(noteId); return; }
+  if (draftKey === serverKey) { await clearLocalDraft(noteId); return; }
   if (!editorShowing(noteId)) return; // the user has already closed or switched notes
 
   openConfirm(
@@ -5040,7 +5053,7 @@ function confirmDelete(id, fromEditor) {
     // server delete is queued in the outbox so it still happens if there's
     // no connection right now (or the request fails).
     await removeCachedNote(id);
-    clearLocalDraft(id);
+    await clearLocalDraft(id);
     unrevealCard(id);
     if (fromEditor) hide('overlay-editor');
     await queueOutbox(id, 'delete', null);
@@ -5492,6 +5505,11 @@ async function downloadNote(id) {
  * ------------------------------------------------------------------- */
 
 function openConfirm(title, message, onYes, yesLabel = 'Delete', calm = false, onCancel = null) {
+  const prevCancel = confirmCancelHandler;
+  confirmCancelHandler = null;
+  if (prevCancel && !document.getElementById('overlay-confirm').classList.contains('hidden')) {
+    try { prevCancel(); } catch (e) { /* ignore prior cancel handler errors */ }
+  }
   confirmCancelHandler = typeof onCancel === 'function' ? onCancel : null;
   document.getElementById('confirm-title').textContent = title;
   document.getElementById('confirm-message').textContent = message;
@@ -5587,7 +5605,9 @@ function openSettings() {
   document.getElementById('settings-b2-bucket').value = c.bucket();
   document.getElementById('settings-b2-keyid').value = c.keyId();
   // The saved key is shown again (masked, with the eye icon to reveal it).
-  document.getElementById('settings-b2-appkey').value = c.appKey();
+    const appKeyEl = document.getElementById('settings-b2-appkey');
+    appKeyEl.value = '';
+    appKeyEl.placeholder = c.appKey() ? 'Saved (leave blank to keep)' : 'Application key';
   setB2Status('', '');
   fillClockLine();
   document.getElementById('settings-version').textContent = (window.KEEPSAKE_VERSION || '1.20.9') + (window.KEEPSAKE_BUILD ? ' · ' + window.KEEPSAKE_BUILD : '');
@@ -6486,7 +6506,8 @@ function fmtDur(sec) { return Number(sec) > 0 ? mmss(sec) : '\u2013:\u2013\u2013
 
 function audioMime(dataUrl) {
   if (isLazyPhotoRef(dataUrl)) {
-    const em = editorMediaManifest[lazyRefName(dataUrl)];
+    const refName = window.KSMedia && typeof KSMedia.refName === 'function' ? KSMedia.refName(dataUrl) : null;
+    const em = refName && editorMediaManifest ? editorMediaManifest[refName] : null;
     return (em && typeof em.t === 'string') ? em.t.toLowerCase() : '';
   }
   const m = /^data:([^;,]+)/.exec(dataUrl || '');
@@ -6619,7 +6640,7 @@ function setClipConvState(id, patch) {
   const next = { ...prev, ...patch };
   clipConvState.set(id, next);
   // Update the inline chip visual fill while converting
-  document.querySelectorAll(`#editor-body .audio-chip[data-id="${id}"]`).forEach((chip) => {
+  document.querySelectorAll(`#editor-body .audio-chip[data-id="${CSS.escape(id)}"]`).forEach((chip) => {
     const active = next.status === 'converting';
     chip.classList.toggle('is-converting', active);
     chip.style.setProperty('--conv', active ? `${Math.max(0, Math.min(100, next.pct || 0))}%` : '0%');
@@ -6702,7 +6723,7 @@ let audioPrioritizedId = null;        // clip id user explicitly tapped while lo
 let pendingAutoplayClipId = null;     // clip id to auto-play the moment it finishes loading
 
 function refreshAudioChip(id) {
-  document.querySelectorAll(`#editor-body ks-audio[data-id="${id}"]`).forEach((el) => {
+  document.querySelectorAll(`#editor-body ks-audio[data-id="${CSS.escape(id)}"]`).forEach((el) => {
     el.innerHTML = audioChipHTML(id);
   });
   renderVoiceViews();
@@ -6733,8 +6754,8 @@ function ensureAudioClipLoaded(id, opts) {
 
   const targetNoteId = editingNoteId;
   const myToken = audioLoadToken;
-  const name = lazyRefName(clip.data);
-  const entryMeta = editorMediaManifest[name];
+  const name = window.KSMedia && typeof KSMedia.refName === 'function' ? KSMedia.refName(clip.data) : null;
+  const entryMeta = name && editorMediaManifest ? editorMediaManifest[name] : null;
   if (!entryMeta || !window.KSMedia || !KSMedia.loadOne) {
     audioLoadFailed.add(id);
     refreshAudioChip(id);
@@ -6881,7 +6902,7 @@ function hydrateAudioChips(root) {
             const d = KSAmr.probeDuration(b64ToBytes(clip.data.slice(comma + 1)));
             if (d > 0) {
               clip.dur = d;
-              document.querySelectorAll(`#editor-body ks-audio[data-id="${id}"]`).forEach((el) => { el.innerHTML = audioChipHTML(id); });
+              document.querySelectorAll(`#editor-body ks-audio[data-id="${CSS.escape(id)}"]`).forEach((el) => { el.innerHTML = audioChipHTML(id); });
             }
           }
         } catch (e) { /* leave unknown */ }
@@ -7056,7 +7077,7 @@ function audioUrlSync(id) {
   if (audioUrls.has(id)) return audioUrls.get(id);
   const clip = editorAudio[id];
   if (!clip) return null;
-  if (typeof clip.data !== 'string') return null;
+  if (typeof clip.data !== 'string' || isLazyPhotoRef(clip.data)) return null;
   const comma = clip.data.indexOf(',');
   if (comma < 0) return null;
   let type = clip.data.slice(5, comma).replace(/;base64$/i, '');
@@ -7105,9 +7126,9 @@ async function convertClipInPlaceToMp3(id, onProgress) {
     }
     const mp3DataUrl = await readFileAsDataURL(blob);
     const finalDur = duration > 0 ? duration : (cur.dur || 0);
-    const url = URL.createObjectURL(blob);
     // Replace the clip in place with the universally playable MP3 and mark the note dirty so it saves.
     if (editorShowing(targetNoteId) && editorAudio[id]) {
+      const url = URL.createObjectURL(blob);
       const oldRaw = audioUrls.get(id);
       if (oldRaw) URL.revokeObjectURL(oldRaw);
       audioUrls.set(id, url);
@@ -7118,7 +7139,7 @@ async function convertClipInPlaceToMp3(id, onProgress) {
         dur: finalDur,
         name: mp3NameFor(cur.name),
       };
-      document.querySelectorAll(`#editor-body ks-audio[data-id="${id}"]`).forEach((el) => { el.innerHTML = audioChipHTML(id); });
+      document.querySelectorAll(`#editor-body ks-audio[data-id="${CSS.escape(id)}"]`).forEach((el) => { el.innerHTML = audioChipHTML(id); });
       if (clipDialogId === id) {
         document.getElementById('clip-meta').textContent = [
           fmtDur(finalDur), formatBytes(estimateImageBytes(mp3DataUrl)), 'MP3', editorAudio[id].name,
@@ -7398,7 +7419,7 @@ function voiceLearnDuration(key, dur) {
   const clip = editorAudio[id];
   if (!clip || clip.dur > 0) return;
   clip.dur = dur;
-  document.querySelectorAll(`#editor-body ks-audio[data-id="${id}"]`).forEach((el) => { el.innerHTML = audioChipHTML(id); });
+  document.querySelectorAll(`#editor-body ks-audio[data-id="${CSS.escape(id)}"]`).forEach((el) => { el.innerHTML = audioChipHTML(id); });
   onEditorContentChanged();
 }
 
@@ -7581,6 +7602,8 @@ function deleteClip(id) {
   voiceStopIf('clip:' + id);
   lazyAudioBlobs.delete(id);
   audioLoadFailed.delete(id);
+  clipConvState.delete(id);
+  if (audioPrioritizedId === id) audioPrioritizedId = null;
   if (pendingAutoplayClipId === id) pendingAutoplayClipId = null;
   const oldUrl = audioUrls.get(id);
   if (oldUrl) { URL.revokeObjectURL(oldUrl); audioUrls.delete(id); }
@@ -7632,7 +7655,7 @@ async function compressSavedPhoto() {
       () => {
         if (!editorShowing(targetNoteId) || editorPhotos[photoId] !== src) return;
         editorPhotos[photoId] = out;
-        document.querySelectorAll(`#editor-body ks-photo[data-id="${photoId}"]`).forEach((el) => hydratePhotos(el.parentNode));
+        document.querySelectorAll(`#editor-body ks-photo[data-id="${CSS.escape(photoId)}"]`).forEach((el) => hydratePhotos(el.parentNode));
         updateSizeMeter();
         onEditorContentChanged();
         syncBarSuccess(`Compressed: ${formatBytes(before)} \u2192 ${formatBytes(after)}`);
@@ -8462,7 +8485,7 @@ function setupRichText() {
             const tag = el.tagName.toLowerCase();
             const stillExists = (tag === 'ks-photo' && editorPhotos[id]) || (tag === 'ks-video' && editorVideos[id]);
             // Never re-insert if this data-id is already present anywhere in #editor-body!
-            if (!stillExists || body.contains(el) || body.querySelector(`${tag}[data-id="${id}"]`)) continue;
+            if (!stillExists || body.contains(el) || body.querySelector(`${tag}[data-id="${CSS.escape(id)}"]`)) continue;
             if (m.target && body.contains(m.target)) {
               m.target.insertBefore(el, m.nextSibling && m.target.contains(m.nextSibling) ? m.nextSibling : null);
             } else {
@@ -9115,7 +9138,8 @@ function init() {
   setupRichText();
   setupMedia();
   setupInk();
-  document.getElementById('version-badge').textContent = 'v' + (window.KEEPSAKE_VERSION || '1.20.9');
+  document.getElementById('version-badge').textContent = 'v' + (window.KEEPSAKE_VERSION || '1.20.10');
+  if (window.KSVideo && typeof KSVideo.sweepOpfsTemps === 'function') KSVideo.sweepOpfsTemps().catch(() => {});
 
   // Connectivity: react the moment the browser notices, and keep retrying
   // on a timer since navigator.onLine can't see a connection that's up but
@@ -9384,6 +9408,12 @@ function dHashDistance(a, b) {
 }
 
 let dupesScanToken = 0;
+const dupesBlobUrls = [];
+function clearDupesBlobUrls() {
+  while (dupesBlobUrls.length) {
+    try { URL.revokeObjectURL(dupesBlobUrls.pop()); } catch (_) {}
+  }
+}
 let dupesScanNoteId = null;
 let dupesSelectedIds = new Set();
 
@@ -9413,6 +9443,7 @@ async function openDuplicateFinder() {
   if (ids.length < 2) { toast('Need at least 2 photos to check for duplicates'); return; }
 
   hide('overlay-size');
+  clearDupesBlobUrls();
   const myToken = ++dupesScanToken;
   dupesScanNoteId = noteId;
   dupesSelectedIds = new Set();
@@ -9450,7 +9481,10 @@ async function openDuplicateFinder() {
       if (isLazyPhotoRef(src)) {
         const resolved = await resolveLazyBlob(src, noteId);
         blob = resolved.blob;
-        if (!thumbUrl) thumbUrl = resolved.fullUrl;
+        if (!thumbUrl && blob) {
+          thumbUrl = URL.createObjectURL(blob);
+          dupesBlobUrls.push(thumbUrl);
+        }
       } else {
         blob = await (await fetch(src)).blob();
         if (!thumbUrl) thumbUrl = src;
@@ -9648,6 +9682,7 @@ function showUpdatePopup(nextVersion) {
   msg.textContent = SyncJobs.size > 0
     ? 'A newer version of Keepsake is ready. Your upload progress is saved — refresh now or once the upload finishes.'
     : 'A newer version of Keepsake is ready. Refresh to switch to the latest version.';
+  pop.classList.toggle('is-in-modal', dialogStack.length > 0);
   pop.classList.remove('hidden');
 }
 
@@ -9669,7 +9704,16 @@ async function checkForAppUpdate(force) {
     const remoteBuild = bm && bm[1] ? bm[1].trim() : '';
     const localBuild = String(window.KEEPSAKE_BUILD || '').trim();
     const newerSemver = localVer && compareSemver(remoteVer, localVer) > 0;
-    const newerBuild = !newerSemver && remoteBuild && localBuild && remoteBuild > localBuild;
+    const parseBuildRank = (b) => {
+      if (/^\d+$/.test(b)) return Number(b);
+      const t = Date.parse(b.replace(' ', 'T') + (/[zZ]|[+-]\d\d:?\d\d$/.test(b) ? '' : 'Z'));
+      return Number.isFinite(t) ? t : null;
+    };
+    const rRank = remoteBuild ? parseBuildRank(remoteBuild) : null;
+    const lRank = localBuild ? parseBuildRank(localBuild) : null;
+    const newerBuild = !newerSemver && remoteBuild && localBuild && (
+      (rRank !== null && lRank !== null) ? (rRank > lRank) : (remoteBuild > localBuild)
+    );
     if (newerSemver || newerBuild) {
       if ('serviceWorker' in navigator) {
         navigator.serviceWorker.getRegistration('./').then((r) => { if (r) r.update().catch(() => {}); }).catch(() => {});
